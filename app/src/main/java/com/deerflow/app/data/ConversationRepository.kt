@@ -7,9 +7,11 @@ import androidx.core.content.ContextCompat
 import com.deerflow.app.data.background.BackgroundConnectionPolicy
 import com.deerflow.app.data.background.BackgroundConnectionService
 import com.deerflow.app.data.background.BackgroundWork
+import com.deerflow.app.data.background.ScheduleCheckWorker
 import com.deerflow.app.data.background.TaskNotifications
 import java.util.concurrent.atomic.AtomicBoolean
 import com.deerflow.app.data.agui.AguiJson
+import com.deerflow.app.data.schedule.*
 import com.deerflow.app.data.settings.AppSettings
 import com.deerflow.app.data.settings.SettingsStore
 import com.deerflow.app.data.waku.*
@@ -68,6 +70,15 @@ class ConversationRepository(
     private val _isConnected = MutableStateFlow(false)
     private val _canSend = MutableStateFlow(false)
     private val _profileKey = MutableStateFlow("")
+    private val _scheduleChatTarget = MutableStateFlow<ScheduleChatTarget?>(null)
+    private val _unreadScheduleThreads = MutableStateFlow<Set<String>>(emptySet())
+    private val _unreadScheduleHistory = MutableStateFlow(false)
+    private val _scheduleAlerts = MutableSharedFlow<ScheduleAlert>(extraBufferCapacity = 8)
+    val scheduleChatTarget = _scheduleChatTarget.asStateFlow()
+    val unreadScheduleThreads = _unreadScheduleThreads.asStateFlow()
+    val unreadScheduleHistory = _unreadScheduleHistory.asStateFlow()
+    val scheduleAlerts = _scheduleAlerts.asSharedFlow()
+    @Volatile private var scheduleView = ScheduleView.OTHER
     private val _pendingPermissions = MutableStateFlow<List<JsonObject>>(emptyList())
     private val _pendingQuestions = MutableStateFlow<List<JsonObject>>(emptyList())
     private val _submissionStatus = MutableStateFlow(WakuSubmissionStatus())
@@ -87,7 +98,7 @@ class ConversationRepository(
     val submissionStatus = _submissionStatus.asStateFlow()
     val artifactHeaders: StateFlow<Map<String, String>> = MutableStateFlow(emptyMap())
 
-    private class Profile(val key: String, var config: AppSettings, val store: WakuSessionStore) {
+    private class Profile(val key: String, var config: AppSettings, val store: WakuSessionStore, val journalFile: ScheduleJournalFile) {
         var selected = ""
         val snapshots = mutableMapOf<String, WakuSnapshot>()
         val catalog = mutableMapOf<String, JsonObject>()
@@ -104,6 +115,9 @@ class ConversationRepository(
         val artifactErrors = mutableMapOf<String, String>()
         val localDirty = mutableSetOf<String>()
         val serverDirty = mutableSetOf<String>()
+        val scheduleNotices = ScheduleNotices()
+        var journal: ScheduleJournal? = null
+        val deferredResults = mutableSetOf<String>()
     }
     private class Runtime(val id: String) {
         var catchingUp = true
@@ -130,6 +144,7 @@ class ConversationRepository(
         val titleChecked = mutableMapOf<String, JsonObject>()
         val catalogRefresh = Mutex()
         val persistence = Mutex()
+        val scheduleIndex = ScheduleSessionIndex()
         val checkpoints = WakuCheckpointWriter()
         val artifactJobs = mutableMapOf<String, Job>()
         lateinit var artifacts: WakuTaskArtifacts
@@ -145,6 +160,11 @@ class ConversationRepository(
     private val legacyStates = mutableMapOf<String, ConversationState>()
 
     init {
+        scope.launch {
+            combine(settings.flow, settings.scheduleAlertsFlow) { config, enabled -> config.isConfigured && enabled }
+                .distinctUntilChanged()
+                .collect { enabled -> ScheduleCheckWorker.configure(appContext, enabled) }
+        }
         scope.launch {
             legacyIndex = readLegacyIndex()
             connectionRequests(settings.flow, retention.keepConnected, network.state, refreshSignal).collectLatest { request ->
@@ -188,6 +208,23 @@ class ConversationRepository(
         if (returning) connectionSupervisor.foreground()
     }
 
+    fun setScheduleView(view: ScheduleView) {
+        scheduleView = view
+        scope.launch { mutex.withLock { profile?.let(::updateScheduleReadState) } }
+    }
+
+    private fun updateScheduleReadState(p: Profile) {
+        if (retention.state.value.visible) {
+            when (scheduleView) {
+                ScheduleView.CHAT -> p.scheduleNotices.unreadThreads.remove(p.selected)
+                ScheduleView.HISTORY -> p.scheduleNotices.unreadHistory = false
+                ScheduleView.OTHER -> Unit
+            }
+        }
+        _unreadScheduleThreads.value = p.scheduleNotices.unreadThreads.toSet()
+        _unreadScheduleHistory.value = p.scheduleNotices.unreadHistory
+    }
+
     private fun ensureBackgroundService() {
         val state = retention.state.value
         if (!state.visible || state.pauseReason != null || state.serviceActive || !serviceRequested.compareAndSet(false, true)) return
@@ -207,14 +244,17 @@ class ConversationRepository(
         serviceRequested.set(false)
         retention.serviceStopped()
     }
-    fun pauseBackgroundConnection(reason: String) { retention.pause(reason) }
+    fun pauseBackgroundConnection(reason: String, byUser: Boolean = false) { retention.pause(reason, byUser) }
 
     fun refresh() { forceHydration.set(true); refreshSignal.update { it + 1 } }
 
     private suspend fun activateProfile(cfg: AppSettings): Profile = mutex.withLock {
         val key = WakuSessionStore.profileNamespace(cfg.endpoint, cfg.token)
         if (profile?.key == key) return@withLock profile!!.also { it.config = cfg; publish(it) }
-        val next = profiles[key] ?: Profile(key, cfg, WakuSessionStore(File(appContext.filesDir, "waku-sessions"), cfg.endpoint, cfg.token)).also { p ->
+        val next = profiles[key] ?: Profile(key, cfg,
+            WakuSessionStore(File(appContext.filesDir, "waku-sessions"), cfg.endpoint, cfg.token),
+            ScheduleJournalFile(appContext.filesDir, key),
+        ).also { p ->
             p.store.list().forEach { stored ->
                 val recovered = stored.copy(pendingCommands = stored.pendingCommands.map { command ->
                     when (command.s("state")) {
@@ -229,6 +269,13 @@ class ConversationRepository(
                 if (recovered.remoteDeleted) p.blocked[id] = REMOTE_DELETED_NOTICE
             }
             p.selected = WakuDraftPolicy.initialSelectedId(p.snapshots, p.remoteIds, p.blocked.keys, initialId)
+            p.journal = runCatching { p.journalFile.read() }.getOrNull()
+            for (snapshot in p.snapshots.values) {
+                if (ScheduleMessages.busy(snapshot.session)) {
+                    val source = ScheduleMessages.nativeId(snapshot.session) ?: continue
+                    p.journal?.bySource?.get(source)?.forEach { p.deferredResults += it.id }
+                }
+            }
             pruneRedundantEmptyDrafts(p, keepId = p.selected)
             profiles[key] = p
         }
@@ -496,6 +543,12 @@ class ConversationRepository(
                 }
             }
             setConnection(link.profile, "已连接", true)
+            recoveryJobs += launch {
+                ScheduleInbox(
+                    read = { input -> ensureCurrent(link); ScheduleApi.manage(link.client, input) },
+                    apply = { page -> receiveSchedules(link.profile.key, page, link) },
+                ).run()
+            }
             link.ended.await()
         } finally {
             recoveryJobs.forEach { it.cancel() }
@@ -655,7 +708,8 @@ class ConversationRepository(
                 ensureCurrent(link)
                 val cached = link.profile.snapshots[id]
                 forceHydrate || attached.runtimeId == null || cached?.replayPosition()?.runtimeId != attached.runtimeId ||
-                    WakuRecovery.needsHistoryRefresh(cached?.session, link.profile.catalog[id])
+                    WakuRecovery.needsHistoryRefresh(cached?.session, link.profile.catalog[id]) ||
+                    WakuCatalogSync.hasNewerIdleReply(cached?.session, link.profile.catalog[id])
             }
             if (needsHydration) {
                 hydrateSnapshot(link, id)
@@ -856,10 +910,19 @@ class ConversationRepository(
                     val accepted = current.pendingCommands.filter {
                         it.s("state") == "accepted" && it["awaitsPermissionResolved"] != JsonPrimitive(true)
                     }.mapNotNull { it.s("targetRequestId") }.toSet()
-                    putSnapshot(p, id, current.copy(interactionReplay = checkpoint,
+                    val nextPermissions = if (page.hasMore) current.permissions else checkpoint.permissions.filterNot { it.s("requestId") in accepted }
+                    val nextUserInputs = if (page.hasMore) current.userInputs else checkpoint.questions.filterNot { it.s("requestId") in accepted }
+                    val nextSession = if (!page.hasMore && nextPermissions.isEmpty() && nextUserInputs.isEmpty() && current.session.s("status") == "waiting") {
+                        current.session.patch("status" to JsonPrimitive("working"))
+                    } else {
+                        current.session
+                    }
+                    putSnapshot(p, id, current.copy(
+                        session = nextSession,
+                        interactionReplay = checkpoint,
                         taskReady = newestReady(current.taskReady, checkpoint.taskReady),
-                        permissions = if (page.hasMore) current.permissions else checkpoint.permissions.filterNot { it.s("requestId") in accepted },
-                        userInputs = if (page.hasMore) current.userInputs else checkpoint.questions.filterNot { it.s("requestId") in accepted },
+                        permissions = nextPermissions,
+                        userInputs = nextUserInputs,
                         interactionsVerified = !page.hasMore), false)
                     flushLocal(p)
                     p.syncStatus[id] = "正在恢复待处理操作… ${page.percent}%"
@@ -1120,7 +1183,7 @@ class ConversationRepository(
         )
     }
 
-    private suspend fun saveRemote(link: Link, sessions: List<JsonObject>) {
+    private suspend fun requestSave(link: Link, sessions: List<JsonObject>): Map<String?, JsonObject> {
         val projects = mutex.withLock {
             ensureCurrent(link)
             val ids = sessions.filter { it.s("id") !in link.profile.remoteIds }.mapNotNull { it.s("project_id") }.toSet()
@@ -1130,7 +1193,11 @@ class ConversationRepository(
             put("projects", JsonArray(projects)); put("liveSessionIds", JsonArray(emptyList())); put("sessions", JsonArray(sessions))
         })
         require(result.s("type") == "taskStateSaved") { "服务器未确认会话保存" }
-        val confirmed = result.objs("sessions").associateBy { it.s("id") }
+        return result.objs("sessions").associateBy { it.s("id") }
+    }
+
+    private suspend fun saveRemote(link: Link, sessions: List<JsonObject>) {
+        val confirmed = requestSave(link, sessions)
         mutex.withLock {
             ensureCurrent(link)
             for (session in sessions) session.s("id")?.let { id ->
@@ -1157,9 +1224,11 @@ class ConversationRepository(
         }
     }
 
-    fun selectThread(id: String) = scope.launch {
+    fun selectThread(id: String, notificationProfile: String? = null) = scope.launch {
         val (link, alreadySynced) = mutex.withLock {
             val p = profile ?: return@launch
+            if (notificationProfile != null && (notificationProfile != p.key ||
+                    (id !in p.remoteIds && id !in p.snapshots) || p.snapshots[id]?.remoteDeleted == true)) return@launch
             active?.takeIf { it.profile === p }?.artifactJobs?.filterKeys { it != id }?.values?.forEach { it.cancel() }
             p.selected = id; publish(p)
             val currentLink = active?.takeIf { it.profile === p }
@@ -1183,6 +1252,217 @@ class ConversationRepository(
             } }
         }
     }
+
+    private suspend fun scheduleDetail(link: Link, id: String): JsonObject {
+        ensureCurrent(link)
+        val detail = link.client.request(wakuCommand("hydrateSession") { put("sessionId", id) })["session"] as? JsonObject
+        if (detail?.s("id") != id) {
+            link.catalogChanges.trySend(Unit)
+            throw IOException("原会话目录已变化")
+        }
+        return detail
+    }
+
+    private suspend fun locateScheduleSource(link: Link, source: String): ScheduleLookup {
+        if (source.isBlank()) return ScheduleLookup.Missing
+        val (catalog, cached) = mutex.withLock {
+            ensureCurrent(link)
+            val p = link.profile
+            val known = p.snapshots.mapNotNull { (id, snap) ->
+                if (snap.remoteDeleted || WakuRecovery.needsHistoryRefresh(snap.session, p.catalog[id])) null
+                else ScheduleMessages.nativeId(snap.session)?.let { id to it }
+            }.toMap()
+            p.catalog.toMap() to known
+        }
+        val match = link.scheduleIndex.find(source, catalog, cached) { scheduleDetail(link, it) }
+        if (match != ScheduleLookup.Missing) return match
+        // Refresh the catalog before falling back to history for an uncached source.
+        for (target in loadCatalog(link)) enqueueSessionSync(link, target)
+        return mutex.withLock {
+            ensureCurrent(link)
+            if (link.profile.catalog == catalog && findMatchingScheduledSession(link.profile, source) == null)
+                ScheduleLookup.Missing else ScheduleLookup.Incomplete
+        }
+    }
+
+    /** A periodic check opens only a short management connection, with no chat subscriptions. */
+    internal suspend fun checkSchedules(config: AppSettings) {
+        val api = ScheduleApi(config)
+        val key = api.profileKey
+        if (profileKey.first { it.isNotBlank() } != key || retention.state.value.pausedByUser) return
+        val page = api.loadPage()
+        receiveSchedules(key, page, null)
+    }
+
+    // Both paths commit to one profile-scoped journal. A concurrent worker and socket can
+    // observe the same result in either order, even if the desktop has already read it.
+    private suspend fun receiveSchedules(key: String, page: ScheduleSnapshot, link: Link?) {
+        val enabled = settings.scheduleAlertsFlow.first()
+        if (link == null && (!enabled || retention.state.value.pausedByUser)) return
+        val config = settings.current()
+        if (!config.isConfigured || WakuSessionStore.profileNamespace(config.endpoint, config.token) != key) return
+        mutex.withLock {
+            if (link != null) ensureCurrent(link)
+            val p = profile?.takeIf { it.key == key } ?: return
+            val previous = p.journal ?: p.journalFile.read()
+            val update = ScheduleJournal.update(previous, page, System.currentTimeMillis())
+            if (previous == update.journal) return
+            for (delivery in update.alerts) {
+                val source = delivery.sourceSessionId.takeIf { it.isNotBlank() }
+                val id = source?.let { findMatchingScheduledSession(p, it) }
+                val pending = id?.let { p.snapshots[it]?.session }?.let(ScheduleMessages::busy) == true
+                if (pending) p.deferredResults += delivery.id
+                val visible = retention.state.value.visible
+                val viewing = visible && if (id == null) scheduleView == ScheduleView.HISTORY
+                    else scheduleView == ScheduleView.CHAT && id == p.selected
+                if (viewing) continue
+                p.scheduleNotices.markUnread(id)
+                val alert = ScheduleAlert(p.key, id, pending, source)
+                val posted = enabled && runCatching { taskNotifications.schedule(alert, delivery) }.getOrDefault(false)
+                if (visible && !posted) _scheduleAlerts.tryEmit(alert)
+            }
+            p.journalFile.write(update.journal)
+            p.journal = update.journal
+            p.deferredResults.retainAll(update.journal.local.mapTo(mutableSetOf()) { it.id })
+            publish(p)
+        }
+    }
+
+    /** A cold notification click may precede catalog hydration. Never open an execution as the source. */
+    suspend fun scheduleThread(alert: ScheduleAlert): String? = withContext(Dispatchers.IO) {
+        val source = alert.sourceSessionId
+        mutex.withLock {
+            val p = profile?.takeIf { it.key == alert.profileKey } ?: return@withContext null
+            if (source != null) {
+                findMatchingScheduledSession(p, source)?.let { return@withContext it }
+            } else {
+                return@withContext alert.threadId?.takeIf { !it.startsWith("legacy:") &&
+                    (it in p.remoteIds || it in p.snapshots) && p.snapshots[it]?.remoteDeleted != true }
+            }
+        }
+        try {
+            withTimeoutOrNull(8_000) {
+                isConnected.first { it }
+                val link = active?.takeIf { it.profile.key == alert.profileKey } ?: return@withTimeoutOrNull null
+                var found: ScheduleLookup
+                do {
+                    found = locateScheduleSource(link, source ?: return@withTimeoutOrNull null)
+                } while (found == ScheduleLookup.Incomplete)
+                (found as? ScheduleLookup.Found)?.threadId
+            }
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun openScheduledSession(
+        nativeSessionId: String,
+        scheduleName: String,
+        workspace: String,
+        approval: String,
+        dueIso: String,
+    ): String {
+        val trimmedSessionId = nativeSessionId.trim()
+        require(trimmedSessionId.isNotEmpty()) { "该执行记录尚未关联会话" }
+        val link = active?.takeIf { it.client.state.value == WakuConnectionState.Connected }
+            ?: error("请先连接服务器后再打开执行会话")
+        val cursor = buildJsonObject {
+            put("provider", "deerFlow")
+            put("sessionId", trimmedSessionId)
+        }
+        val existingId = mutex.withLock {
+            ensureCurrent(link)
+            findMatchingScheduledSession(link.profile, trimmedSessionId)
+        }
+        if (existingId != null) {
+            selectThread(existingId)
+            return existingId
+        }
+
+        val targetWorkspace = workspace.trim().ifBlank { link.profile.config.workspace }
+        val result = link.client.request(wakuCommand("loadProviderSession") {
+            put("cursor", cursor)
+            put("cwd", targetWorkspace)
+        }, timeoutMs = 30_000L)
+        val history = result["history"] as? JsonObject ?: error("无法读取执行会话历史")
+        val dueSeconds = runCatching {
+            java.time.OffsetDateTime.parse(dueIso.trim()).toEpochSecond()
+        }.getOrDefault(System.currentTimeMillis() / 1000L)
+        val title = scheduleName.trim().takeIf(String::isNotEmpty)?.let { "定时任务 · $it" } ?: "定时任务会话"
+        val runtimeMode = if (approval == "allow_always") WakuToolApproval.RUNTIME_MODE else "ask"
+
+        var createdId: String? = null
+        var createdSession: JsonObject? = null
+        mutex.withLock {
+            ensureCurrent(link)
+            val p = link.profile
+            val concurrent = findMatchingScheduledSession(p, trimmedSessionId)
+            if (concurrent != null) {
+                createdId = concurrent
+                return@withLock
+            }
+            val id = UUID.randomUUID().toString()
+            val projectId = UUID.nameUUIDFromBytes("${p.key}/$targetWorkspace".toByteArray()).toString()
+            p.projects.putIfAbsent(
+                projectId,
+                WakuProjection.createProject(projectId, "Schedule workspace", targetWorkspace, dueSeconds * 1000L),
+            )
+            val session = WakuProjection.createSession(id, projectId, p.config.modelName, dueSeconds * 1000L).patch(
+                "title" to JsonPrimitive(title),
+                "provider_cursor" to cursor,
+                "runtime_mode" to JsonPrimitive(runtimeMode),
+                "status" to JsonPrimitive("idle"),
+                "messages" to history.arr("messages"),
+                "turns" to history.arr("turns"),
+                "transcript_blocks" to history.arr("transcript_blocks"),
+                "last_reply_at" to JsonPrimitive(dueSeconds),
+            )
+            val snapshot = WakuProjection.fromSession(session)
+            p.snapshots[id] = snapshot
+            p.artifacts[id] = snapshot.artifactFiles
+            createdId = id
+            createdSession = session
+        }
+
+        val id = checkNotNull(createdId)
+        val sessionToSave = createdSession ?: run {
+            selectThread(id)
+            return id
+        }
+        try {
+            saveRemote(link, listOf(sessionToSave))
+        } catch (error: Exception) {
+            mutex.withLock {
+                if (active === link && profile === link.profile) {
+                    link.profile.snapshots.remove(id)
+                    link.profile.localDirty -= id
+                    link.profile.serverDirty -= id
+                    link.profile.artifacts.remove(id)
+                }
+            }
+            throw error
+        }
+        mutex.withLock {
+            ensureCurrent(link)
+            val p = link.profile
+            link.artifactJobs.filterKeys { it != id }.values.forEach { it.cancel() }
+            p.ready += id
+            p.selected = id
+            flushLocal(p)
+            publish(p)
+        }
+        return id
+    }
+
+    private fun findMatchingScheduledSession(p: Profile, nativeSessionId: String): String? =
+        p.snapshots.entries.firstOrNull { (id, snapshot) ->
+            if (id.startsWith("legacy:") || snapshot.remoteDeleted) return@firstOrNull false
+            val cursor = snapshot.session["provider_cursor"] as? JsonObject ?: return@firstOrNull false
+            cursor.s("provider") == "deerFlow" && cursor.s("sessionId") == nativeSessionId
+        }?.key
 
     fun send(text: String, attachments: List<PendingAttachment> = emptyList(), onPersisted: () -> Unit = {}): Job {
         val captured = selection
@@ -1434,9 +1714,17 @@ class ConversationRepository(
                         // this card on the same server permissionResolved event or turn end.
                         if (active === link && target != null && sealed == null) {
                             val old = p.snapshots.getValue(id)
+                            val remainingPermissions = if (kind == "respond") old.permissions.filterNot { it.s("requestId") == target } else old.permissions
+                            val remainingUserInputs = if (kind == "respondUserInput") old.userInputs.filterNot { it.s("requestId") == target } else old.userInputs
+                            val updatedSession = if (old.interactionsVerified && remainingPermissions.isEmpty() && remainingUserInputs.isEmpty() && old.session.s("status") == "waiting") {
+                                old.session.patch("status" to JsonPrimitive("working"))
+                            } else {
+                                old.session
+                            }
                             putSnapshot(p, id, old.copy(
-                                permissions = if (kind == "respond") old.permissions.filterNot { it.s("requestId") == target } else old.permissions,
-                                userInputs = if (kind == "respondUserInput") old.userInputs.filterNot { it.s("requestId") == target } else old.userInputs,
+                                session = updatedSession,
+                                permissions = remainingPermissions,
+                                userInputs = remainingUserInputs,
                             ), false)
                             flushLocal(p); publish(p)
                         }
@@ -1472,7 +1760,9 @@ class ConversationRepository(
 
     private fun removeLocalSessionLocked(p: Profile, link: Link?, id: String) {
         link?.artifactJobs?.remove(id)?.cancel()
+        discardLocalScheduleResults(p, id)
         p.store.delete(id); p.snapshots.remove(id); p.catalog.remove(id); p.remoteIds -= id; p.drafts -= id
+        p.scheduleNotices.unreadThreads.remove(id)
         p.localDirty -= id; p.serverDirty -= id; p.ready -= id; p.syncing -= id
         p.blocked.remove(id); p.artifacts.remove(id); p.artifactErrors.remove(id)
         p.syncErrors.remove(id); p.syncStatus.remove(id)
@@ -1762,7 +2052,19 @@ class ConversationRepository(
         return if (workspace?.s("kind") == "worktree") workspace.s("path") ?: p.config.workspace
         else p.projects[session.s("project_id")]?.s("path") ?: p.config.workspace
     }
+    private fun discardLocalScheduleResults(p: Profile, id: String) {
+        val source = ScheduleMessages.nativeId(p.snapshots[id]?.session) ?: return
+        val journal = p.journal ?: return
+        val reduced = journal.withoutSource(source)
+        if (reduced === journal) return
+        p.journalFile.write(reduced)
+        p.journal = reduced
+    }
+
     private fun putSnapshot(p: Profile, id: String, snapshot: WakuSnapshot, serverDirty: Boolean = true) {
+        if (snapshot.remoteDeleted || WakuRecovery.needsHistoryRefresh(p.snapshots[id]?.session, snapshot.session)) {
+            discardLocalScheduleResults(p, id)
+        }
         p.snapshots[id] = snapshot; p.localDirty += id
         p.artifacts[id] = snapshot.artifactFiles
         if (serverDirty) p.serverDirty += id
@@ -1805,10 +2107,12 @@ class ConversationRepository(
                 (id == null || WakuDraftPolicy.shouldShowInThreadList(id, p.snapshots[id], p.remoteIds, p.blocked.keys))
         }.mapNotNull { session ->
             val id = session.s("id") ?: return@mapNotNull null
+            val source = ScheduleMessages.nativeId(p.snapshots[id]?.session)
+            val lastResult = source?.let { p.journal?.bySource?.get(it)?.lastOrNull()?.createdMs }
             ThreadMeta(
                 id = id,
                 title = WakuSessionTitles.display(session),
-                lastActive = session.n("updated_at") * 1000,
+                lastActive = maxOf(session.n("updated_at") * 1000, lastResult ?: 0L),
                 isTitleFetched = true,
                 remoteDeleted = p.snapshots[id]?.remoteDeleted == true,
             )
@@ -1824,9 +2128,27 @@ class ConversationRepository(
         )
         val snapshot = p.snapshots[p.selected]
         val readOnly = p.selected.startsWith("legacy:")
+        updateScheduleReadState(p)
+        _scheduleChatTarget.value = if (!readOnly && snapshot != null && !snapshot.remoteDeleted &&
+            p.selected in p.remoteIds && p.selected in p.ready && p.selected !in p.blocked &&
+            snapshot.pendingHistory == null && liveLink != null) {
+            ScheduleMessages.nativeId(snapshot.session)?.let { nativeId ->
+                ScheduleChatTarget(p.key, nativeId, WakuSessionTitles.display(snapshot.session))
+            }
+        } else null
         val submission = WakuSubmissionStatus.from(snapshot?.pendingCommands.orEmpty())
         _submissionStatus.value = submission
-        _state.value = if (readOnly) legacyStates.getOrPut(p.selected) { readLegacy(p.selected) } else snapshot?.let { WakuProjection.display(it) }
+        _state.value = if (readOnly) legacyStates.getOrPut(p.selected) { readLegacy(p.selected) } else snapshot?.let {
+            val source = ScheduleMessages.nativeId(it.session)
+            val local = if (source == null || it.remoteDeleted || it.pendingHistory != null ||
+                WakuRecovery.needsHistoryRefresh(it.session, p.catalog[p.selected])) emptyList()
+                else p.journal?.bySource?.get(source).orEmpty()
+            if (local.isNotEmpty() && !ScheduleMessages.busy(it.session)) {
+                local.forEach { row -> p.deferredResults.remove(row.id) }
+            }
+            val extras = ScheduleMessages.extras(it.session, local.filterNot { row -> row.id in p.deferredResults })
+            WakuProjection.display(it, extras)
+        }
             ?: ConversationState(p.selected, status = "正在加载会话…")
         submission.progress?.let { _state.value = _state.value.copy(status = it) }
         p.blocked[p.selected]?.let { _state.value = _state.value.copy(status = it) }

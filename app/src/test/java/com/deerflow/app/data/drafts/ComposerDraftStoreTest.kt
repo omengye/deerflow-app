@@ -42,4 +42,25 @@ class ComposerDraftStoreTest {
         assertTrue(runCatching { store.load("p|t") }.isFailure)
         assertEquals("{broken", directory.listFiles()!!.single().readText())
     }
+    @Test fun `attachments default to OSS and inherit existing draft upload target`() = runBlocking {
+        val defaultAttachment = DraftAttachment("content://documents/item/1", "photo.jpg", "image/jpeg", 456)
+        assertTrue(defaultAttachment.uploadToOss)
+        assertTrue(DraftAttachment.targetUploadToOss(emptyList()))
+        assertTrue(DraftAttachment.targetUploadToOss(listOf(defaultAttachment)))
+        assertFalse(DraftAttachment.targetUploadToOss(listOf(defaultAttachment.copy(uploadToOss = false))))
+
+        val directory = temporary.newFolder()
+        val store = ComposerDraftStore(directory)
+        val serverAttachment = DraftAttachment("content://documents/item/2", "doc.txt", "text/plain", 789, uploadToOss = false)
+        val ossDraft = ComposerDraft("oss", listOf(defaultAttachment))
+        val serverDraft = ComposerDraft("server", listOf(serverAttachment))
+        store.save("p|oss", ossDraft)
+        store.save("p|server", serverDraft)
+
+        assertEquals(ossDraft, store.load("p|oss"))
+        assertEquals(serverDraft, store.load("p|server"))
+        val rawContents = directory.listFiles()!!.map { it.readText() }
+        assertTrue(rawContents.any { it.contains("\"uploadToOss\":true") })
+        assertTrue(rawContents.any { it.contains("\"uploadToOss\":false") })
+    }
 }

@@ -22,8 +22,8 @@ android {
         applicationId = "com.deerflow.app"
         minSdk = 30
         targetSdk = 36
-        versionCode = 17
-        versionName = "2.5.1"
+        versionCode = 19
+        versionName = "2.7.0"
         testInstrumentationRunner = "com.deerflow.app.OssSmokeInstrumentation"
     }
 
@@ -67,6 +67,7 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.navigation.compose)
+    implementation(libs.androidx.work.runtime)
     implementation(libs.androidx.activity.compose)
 
     implementation(platform(libs.androidx.compose.bom))

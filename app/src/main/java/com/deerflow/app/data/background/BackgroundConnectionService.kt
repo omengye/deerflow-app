@@ -63,7 +63,7 @@ class BackgroundConnectionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_PAUSE) {
-            repo.pauseBackgroundConnection("已暂停后台接收，返回应用后会恢复")
+            repo.pauseBackgroundConnection("已暂停后台接收，返回应用后会恢复", byUser = true)
             finish()
         }
         // Do not resurrect the process or replay user commands after a system/user stop.

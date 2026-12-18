@@ -151,6 +151,21 @@ class WakuCatalogSyncTest {
     }
 
     @Test
+    fun desktopAppendedReplyWithoutRuntimeEventRefreshesAttachedChatOnlyOnce() {
+        val before = summary("origin", lastReplyAt = 100L)
+        val after = summary("origin", lastReplyAt = 110L)
+        fun targets(snapshot: JsonObject, synced: Map<String, WakuCatalogSync.Fingerprint> = emptyMap()) =
+            WakuCatalogSync.sessionsToSync(
+                "other", mapOf("origin" to before), mapOf("origin" to after),
+                mapOf("origin" to WakuProjection.fromSession(snapshot)), setOf("origin"), synced, true,
+            )
+        assertEquals(listOf(WakuCatalogSync.SyncTarget("origin", true)), targets(before))
+        assertTrue(targets(after).isEmpty())
+        assertTrue(targets(before, mapOf("origin" to WakuCatalogSync.fingerprint(after))).isEmpty())
+        assertTrue(targets(summary("origin", status = "working", lastReplyAt = 100L)).isEmpty())
+    }
+
+    @Test
     fun alreadyAttachedSessionDoesNotResyncOnSaveTaskStateEcho() {
         val prev = summary("s-live", status = "working", updatedAt = 1_000L, lastReplyAt = 1_000L)
         val echo = summary("s-live", status = "idle", updatedAt = 1_010L, lastReplyAt = 1_010L)

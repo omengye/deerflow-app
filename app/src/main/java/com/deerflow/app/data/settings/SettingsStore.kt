@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.net.URI
 import java.security.KeyStore
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.deerflow.app.data.oss.S3Settings
+import com.deerflow.app.data.tts.TtsSettings
 import kotlinx.serialization.json.Json
 
 private val Context.dataStore by preferencesDataStore(
@@ -64,12 +66,16 @@ data class AppSettings(
 /** Token plaintext exists only in memory; preferences contain an Android Keystore encrypted value. */
 class SettingsStore(private val context: Context) {
     private val ossCipherKey = stringPreferencesKey("oss_credentials_encrypted_v1")
+    private val ttsCipherKey = stringPreferencesKey("tts_settings_encrypted_v1")
+    private val autoReadThreadsKey = stringSetPreferencesKey("tts_auto_read_threads_v1")
+    private val ttsJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val endpointKey = stringPreferencesKey("endpoint")
     private val tokenCipherKey = stringPreferencesKey("waku_token_encrypted_v1")
     private val workspaceKey = stringPreferencesKey("waku_workspace")
     private val modelKey = stringPreferencesKey("waku_model")
     private val configuredKey = stringPreferencesKey("waku_configured")
     private val backgroundKeepAliveKey = booleanPreferencesKey("waku_background_keep_alive")
+    private val scheduleAlertsKey = booleanPreferencesKey("schedule_phone_alerts")
     private val oldTokenKey = stringPreferencesKey("token")
     private val oldHeadersKey = stringPreferencesKey("headers")
     private val oldStateKey = stringPreferencesKey("initial_state")
@@ -99,6 +105,13 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[backgroundKeepAliveKey] = enabled }
     }
 
+    val scheduleAlertsFlow: Flow<Boolean> = context.dataStore.data.map { it[scheduleAlertsKey] ?: true }
+        .distinctUntilChanged()
+
+    suspend fun setScheduleAlerts(enabled: Boolean) {
+        context.dataStore.edit { it[scheduleAlertsKey] = enabled }
+    }
+
     /** Separate flow: editing OSS credentials must not restart a Waku connection. */
     val ossFlow: Flow<S3Settings> = context.dataStore.data.map { prefs ->
         val encrypted = prefs[ossCipherKey]
@@ -113,6 +126,42 @@ class SettingsStore(private val context: Context) {
         require(settings.validationError == null) { settings.validationError.orEmpty() }
         val encrypted = TokenCipher.encrypt(Json.encodeToString(S3Settings.serializer(), settings))
         context.dataStore.edit { it[ossCipherKey] = encrypted }
+    }
+
+    /** Separate flow: editing TTS settings must not restart a live Waku connection. */
+    val ttsFlow: Flow<TtsSettings> = context.dataStore.data.map { prefs ->
+        val encrypted = prefs[ttsCipherKey]
+        if (encrypted == null) TtsSettings() else runCatching {
+            ttsJson.decodeFromString(TtsSettings.serializer(), TokenCipher.decrypt(encrypted))
+        }.getOrElse { TtsSettings() }
+    }.distinctUntilChanged()
+
+    suspend fun currentTts(): TtsSettings = ttsFlow.first()
+
+    suspend fun saveTts(settings: TtsSettings) {
+        val normalized = settings.normalized()
+        require(normalized.validationError == null) { normalized.validationError.orEmpty() }
+        val encrypted = TokenCipher.encrypt(ttsJson.encodeToString(TtsSettings.serializer(), normalized))
+        context.dataStore.edit { it[ttsCipherKey] = encrypted }
+    }
+
+    /** Separate flow: per-thread auto-read preference does not affect Waku connections. */
+    val autoReadThreadsFlow: Flow<Set<String>> = context.dataStore.data.map { prefs ->
+        prefs[autoReadThreadsKey].orEmpty()
+    }.distinctUntilChanged()
+
+    suspend fun setThreadAutoRead(threadKey: String, enabled: Boolean) {
+        val normalizedKey = threadKey.trim()
+        if (normalizedKey.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val current = prefs[autoReadThreadsKey].orEmpty()
+            val updated = if (enabled) current + normalizedKey else current - normalizedKey
+            if (updated.isEmpty()) prefs.remove(autoReadThreadsKey) else prefs[autoReadThreadsKey] = updated
+        }
+    }
+
+    suspend fun removeThreadAutoRead(threadKey: String) {
+        setThreadAutoRead(threadKey, enabled = false)
     }
 
     private fun memoryKey(endpoint: String) = stringPreferencesKey("memory_pending_" +
@@ -152,6 +201,67 @@ class SettingsStore(private val context: Context) {
             prefs.remove(oldHeadersKey)
             prefs.remove(oldStateKey)
             prefs.remove(oldModelsKey)
+        }
+    }
+
+    suspend fun exportBackupPayload(): SettingsBackupPayload {
+        val app = current()
+        val connection = if (app.isConfigured) {
+            SettingsBackupConnection(
+                endpoint = app.endpoint.trim(),
+                token = app.token.trim(),
+                workspace = app.workspace.trim(),
+                modelName = app.modelName?.trim()?.takeIf(String::isNotBlank),
+            )
+        } else {
+            null
+        }
+        val keepBackground = backgroundKeepAliveFlow.first()
+        val oss = currentOss().takeIf { it.configured }
+        val tts = currentTts().normalized().takeIf { it.hasSavedConfiguration }
+        val autoReadThreads = autoReadThreadsFlow.first()
+            .asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sorted()
+            .toList()
+        return SettingsBackupPayload(
+            schemaVersion = SettingsBackup.CURRENT_SCHEMA_VERSION,
+            connection = connection,
+            keepBackgroundConnection = keepBackground,
+            oss = oss,
+            tts = tts,
+            autoReadThreads = autoReadThreads,
+        )
+    }
+
+    suspend fun restoreBackupPayload(payload: SettingsBackupPayload) {
+        val validated = SettingsBackup.validatePayload(payload)
+        // Encrypt all secrets before opening DataStore edit so a keystore error aborts atomically.
+        val encryptedToken = validated.connection?.token?.takeIf(String::isNotBlank)?.let(TokenCipher::encrypt)
+        val encryptedOss = validated.oss?.let { TokenCipher.encrypt(Json.encodeToString(S3Settings.serializer(), it)) }
+        val encryptedTts = validated.tts?.let { TokenCipher.encrypt(ttsJson.encodeToString(TtsSettings.serializer(), it)) }
+        val cleanedThreads = validated.autoReadThreads.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
+        context.dataStore.edit { prefs ->
+            validated.connection?.let { conn ->
+                prefs[endpointKey] = conn.endpoint
+                prefs[workspaceKey] = conn.workspace
+                prefs[configuredKey] = "true"
+                if (encryptedToken == null) prefs.remove(tokenCipherKey) else prefs[tokenCipherKey] = encryptedToken
+                conn.modelName?.takeIf(String::isNotBlank)?.let { prefs[modelKey] = it }
+                    ?: prefs.remove(modelKey)
+                prefs.remove(oldTokenKey)
+                prefs.remove(oldHeadersKey)
+                prefs.remove(oldStateKey)
+                prefs.remove(oldModelsKey)
+            }
+
+            if (encryptedOss == null) prefs.remove(ossCipherKey) else prefs[ossCipherKey] = encryptedOss
+            if (encryptedTts == null) prefs.remove(ttsCipherKey) else prefs[ttsCipherKey] = encryptedTts
+            prefs[backgroundKeepAliveKey] = validated.keepBackgroundConnection
+            if (cleanedThreads.isEmpty()) prefs.remove(autoReadThreadsKey) else prefs[autoReadThreadsKey] = cleanedThreads
         }
     }
 }

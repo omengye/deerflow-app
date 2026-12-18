@@ -81,6 +81,7 @@ object WakuProjection {
         val payload = event["payload"] ?: JsonNull
         val data = payload as? JsonObject
         val epochChanged = previous != null && previous.text("epoch") != epoch
+        val interactionsKnown = snapshot.interactionsVerified && !epochChanged
         val mutable = MutableProjection(snapshot.session, nowMillis, "$sessionId/$runtimeId/$epoch/$sequence")
         var permissions = if (epochChanged) emptyList() else snapshot.permissions
         var userInputs = if (epochChanged) emptyList() else snapshot.userInputs
@@ -115,8 +116,12 @@ object WakuProjection {
             "steeringUpdated" -> if (data != null) mutable.steering(data)
             "turnStarted" -> mutable.startTurn()
             "textDelta" -> payload.stringOrNull()?.let { mutable.text(it) }
-            "reasoningDelta" -> payload.stringOrNull()?.let { mutable.reasoning(it) }
-            "activity", "richActivity" -> if (data != null) mutable.activity(data)
+            "reasoningDelta" -> payload.stringOrNull()?.let {
+                mutable.reasoning(it, clearWaiting = interactionsKnown && permissions.isEmpty() && userInputs.isEmpty())
+            }
+            "activity", "richActivity" -> if (data != null) {
+                mutable.activity(data, clearWaiting = interactionsKnown && permissions.isEmpty() && userInputs.isEmpty())
+            }
             "permission" -> if (data?.text("requestId") != null) {
                 permissions = permissions.filterNot { it.text("requestId") == data.text("requestId") } + data
                 mutable.status = "waiting"
@@ -127,13 +132,22 @@ object WakuProjection {
             }
             "permissionResolved" -> data?.text("requestId")?.let { request ->
                 val hadCard = permissions.any { it.text("requestId") == request }
+                val hadCommand = commands.any { it.text("kind") == "respond" && it.text("targetRequestId") == request }
                 permissions = permissions.filterNot { it.text("requestId") == request }
                 commands = commands.filterNot { it.text("kind") == "respond" && it.text("targetRequestId") == request }
-                if (hadCard && permissions.isEmpty() && userInputs.isEmpty() && mutable.status == "waiting") {
+                if ((hadCard || hadCommand || interactionsKnown) && permissions.isEmpty() && userInputs.isEmpty() && mutable.status == "waiting") {
                     mutable.status = "working"
                 }
             }
-            "userInputResolved" -> userInputs = userInputs.filterNot { it.text("requestId") == data?.text("requestId") }
+            "userInputResolved" -> data?.text("requestId")?.let { request ->
+                val hadCard = userInputs.any { it.text("requestId") == request }
+                val hadCommand = commands.any { it.text("kind") == "respondUserInput" && it.text("targetRequestId") == request }
+                userInputs = userInputs.filterNot { it.text("requestId") == request }
+                commands = commands.filterNot { it.text("kind") == "respondUserInput" && it.text("targetRequestId") == request }
+                if ((hadCard || hadCommand || interactionsKnown) && permissions.isEmpty() && userInputs.isEmpty() && mutable.status == "waiting") {
+                    mutable.status = "working"
+                }
+            }
             "turnParked" -> { mutable.finishStreams(); mutable.status = "background" }
             "turnFinished" -> {
                 mutable.finishTurn(if (data?.flag("success") == true) "completed" else "failed", data?.text("summary"))
@@ -174,7 +188,7 @@ object WakuProjection {
         }
     }
 
-    fun display(snapshot: WakuSnapshot): ConversationState {
+    fun display(snapshot: WakuSnapshot, localMessages: List<JsonObject> = emptyList()): ConversationState {
         val session = snapshot.session
         val messages = session.objects("messages")
         val turns = session.objects("turns").mapIndexedNotNull { index, turn -> turn.text("id")?.let { it to (index + 1) } }.toMap()
@@ -214,8 +228,9 @@ object WakuProjection {
                 }
             }
         }
-        appendWork(0)
-        messages.forEachIndexed { index, message ->
+        // Insert phone-only results without shifting the server's after_message transcript indices.
+        val history = mutableListOf<ChatMessage>()
+        fun appendMessage(index: Int, message: JsonObject) {
             val role = message.text("role") ?: "assistant"
             val id = message.text("id") ?: stableId("${session.text("id")}/message/$index")
             val kind = when (role) { "user" -> BlockKind.USER; "system" -> BlockKind.SYSTEM; else -> BlockKind.ASSISTANT }
@@ -223,12 +238,24 @@ object WakuProjection {
             blocks += DisplayBlock("waku:message:$id", kind, if (role == "user") "You" else "Assistant",
                 submitted?.text ?: message.text("display_content") ?: message.text("content").orEmpty(), messageId = id,
                 turnIndex = turns[message.text("turn_id")], attachments = submitted?.attachments.orEmpty())
+            history += ChatMessage(role = role, id = message.text("id"),
+                content = JsonPrimitive(message.text("display_content") ?: message.text("content").orEmpty()))
+        }
+        appendWork(0)
+        var localIndex = 0
+        messages.forEachIndexed { index, message ->
+            while (localIndex < localMessages.size &&
+                (localMessages[localIndex].number("created_at") ?: 0) < (message.number("created_at") ?: 0)) {
+                appendMessage(messages.size + localIndex, localMessages[localIndex++])
+            }
+            appendMessage(index, message)
             appendWork(index + 1)
         }
+        while (localIndex < localMessages.size) appendMessage(messages.size + localIndex, localMessages[localIndex++])
         val status = session.text("status") ?: "idle"
         return ConversationState(threadId = session.text("id").orEmpty(), status = status,
             running = status in setOf("connecting", "working", "waiting", "background"), blocks = blocks,
-            history = messages.map { ChatMessage(role = it.text("role") ?: "assistant", id = it.text("id"), content = JsonPrimitive(it.text("display_content") ?: it.text("content").orEmpty())) })
+            history = history)
     }
 
     private class MutableProjection(session: JsonObject, val now: Long, val eventKey: String) {
@@ -289,8 +316,9 @@ object WakuProjection {
             } else messages += message(id("assistant"), runningTurn?.text("id"), "assistant", delta, true)
             status = "working"
         }
-        fun reasoning(delta: String) {
+        fun reasoning(delta: String, clearWaiting: Boolean = false) {
             if (delta.isEmpty() || runningTurn == null) return
+            if (clearWaiting && status == "waiting") status = "working"
             finishMessages()
             val blockIndex = blocks.lastIndex
             val last = blocks.lastOrNull()
@@ -308,8 +336,9 @@ object WakuProjection {
             "kind" to JsonPrimitive("tool"), "title" to JsonPrimitive("Tool"), "detail" to JsonNull, "arguments" to JsonNull, "output" to JsonNull,
             "failed" to JsonPrimitive(false), "complete" to JsonPrimitive(false), "image_urls" to JsonArray(emptyList()),
             "file_changes" to JsonArray(emptyList()), "reasoning" to JsonNull)
-        fun activity(incoming: JsonObject) {
+        fun activity(incoming: JsonObject, clearWaiting: Boolean = false) {
             if (runningTurn == null) return
+            if (clearWaiting && status == "waiting") status = "working"
             finishMessages(); finishReasoning()
             val sourceId = incoming.text("source_id") ?: incoming.text("id")
             val normalized = JsonObject(defaultActivity(id("activity")).toMutableMap().apply {

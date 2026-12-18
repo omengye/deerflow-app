@@ -191,7 +191,7 @@ fun OssSettingsScreen(onBack: () -> Unit, vm: OssSettingsViewModel = viewModel()
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "选择附件后可在输入区切换上传到 OSS。默认上传到会话服务器；生成的产物保持服务端存储。",
+                        text = "拍照或选择文件默认上传到 OSS，可在输入区切换上传到会话服务器；生成的产物保持服务端存储。",
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.onSurfaceVariant,
                     )

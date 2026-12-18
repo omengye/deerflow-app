@@ -47,6 +47,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
@@ -55,8 +56,10 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -124,6 +127,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+enum class TtsBlockUiState { IDLE, LOADING, PLAYING, PAUSED }
+
 /** Renders one transcript block in a clean, full-width AI agent document stream. */
 @Composable
 fun BlockCard(
@@ -131,6 +136,9 @@ fun BlockCard(
     modifier: Modifier = Modifier,
     artifactHeaders: Map<String, String> = emptyMap(),
     isStreaming: Boolean = false,
+    ttsEnabled: Boolean = false,
+    ttsState: TtsBlockUiState = TtsBlockUiState.IDLE,
+    onToggleReadAloud: (() -> Unit)? = null,
     resolveMessageFile: (suspend (MessageFile) -> AgentArtifact)? = null,
     resolveGeneratedImage: (suspend (String) -> AgentArtifact)? = null,
     imageReloadKey: Any? = null,
@@ -229,33 +237,95 @@ fun BlockCard(
                             color = scheme.primary,
                             modifier = Modifier.padding(top = 2.dp),
                         )
-                    } else if (!isStreaming && displayText.isNotBlank()) {
+                    }
+                    val showCopyAction = !isStreaming && displayText.isNotBlank()
+                    val showTtsAction = ttsEnabled && onToggleReadAloud != null && displayText.isNotBlank()
+                    if (showCopyAction || showTtsAction) {
                         Row(
                             modifier = Modifier.padding(top = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        clipboard.setText(AnnotatedString(displayText))
-                                        copied = true
+                            if (showCopyAction) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            clipboard.setText(AnnotatedString(displayText))
+                                            copied = true
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                                        contentDescription = "复制回复",
+                                        tint = if (copied) semantic.success else scheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text(
+                                        text = if (copied) "已复制" else "复制",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (copied) semantic.success else scheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (showTtsAction) {
+                                val ttsLabel = when (ttsState) {
+                                    TtsBlockUiState.LOADING -> "合成中…"
+                                    TtsBlockUiState.PLAYING -> "停止"
+                                    TtsBlockUiState.PAUSED -> "已暂停"
+                                    TtsBlockUiState.IDLE -> "朗读"
+                                }
+                                val ttsTint = if (ttsState == TtsBlockUiState.IDLE) scheme.onSurfaceVariant else scheme.primary
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable(onClick = onToggleReadAloud!!)
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    when (ttsState) {
+                                        TtsBlockUiState.LOADING -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(13.dp),
+                                                strokeWidth = 1.8.dp,
+                                                color = ttsTint,
+                                            )
+                                        }
+                                        TtsBlockUiState.PLAYING -> {
+                                            Icon(
+                                                imageVector = Icons.Default.Stop,
+                                                contentDescription = "停止朗读",
+                                                tint = ttsTint,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                        TtsBlockUiState.PAUSED -> {
+                                            Icon(
+                                                imageVector = Icons.Default.PlayArrow,
+                                                contentDescription = "继续或停止朗读",
+                                                tint = ttsTint,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                        TtsBlockUiState.IDLE -> {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                                                contentDescription = "朗读回复",
+                                                tint = ttsTint,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
                                     }
-                                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
-                                    contentDescription = "复制回复",
-                                    tint = if (copied) semantic.success else scheme.onSurfaceVariant,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Text(
-                                    text = if (copied) "已复制" else "复制",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (copied) semantic.success else scheme.onSurfaceVariant,
-                                )
+                                    Text(
+                                        text = ttsLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ttsTint,
+                                    )
+                                }
                             }
                         }
                     }
@@ -490,11 +560,8 @@ fun BlockCard(
     }
 }
 
-private fun mapAssistantDisplayContent(raw: String): String = when (raw) {
-    "The turn completed without a text response." -> "本轮处理已完成（无额外文字回复）。"
-    "The turn stopped before a response." -> "处理在生成回复前已停止。"
-    else -> raw
-}
+private fun mapAssistantDisplayContent(raw: String): String =
+    com.deerflow.app.data.tts.TtsTextSanitizer.mapDisplayContent(raw)
 
 private fun extractThinkingPreview(raw: String, isStreaming: Boolean): String? {
     val lines = raw.lineSequence()

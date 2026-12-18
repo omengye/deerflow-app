@@ -127,13 +127,15 @@ class BackgroundConnectionPolicyTest {
                 policy.setVisible(true)
                 policy.serviceStarted()
                 policy.setVisible(false)
-                policy.pause(reason)
+                policy.pause(reason, byUser = reason == "用户暂停")
+                assertEquals(reason == "用户暂停", policy.state.value.pausedByUser)
                 assertFalse(policy.state.value.keepConnected)
                 policy.serviceStopped()
                 policy.serviceStarted()
                 assertFalse(policy.state.value.keepConnected)
                 policy.setVisible(true)
                 assertNull(policy.state.value.pauseReason)
+                assertFalse(policy.state.value.pausedByUser)
                 assertTrue(policy.state.value.keepConnected)
             } finally { owner.cancel() }
         }

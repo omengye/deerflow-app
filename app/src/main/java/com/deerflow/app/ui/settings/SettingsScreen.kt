@@ -5,6 +5,8 @@ import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -27,13 +29,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -46,6 +52,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -64,8 +71,14 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.deerflow.app.data.background.TaskNotifications
+import com.deerflow.app.data.settings.SettingsBackup
 import com.deerflow.app.ui.theme.deerflowColors
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -73,6 +86,7 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onOpenMemory: () -> Unit = {},
     onOpenOss: () -> Unit = {},
+    onOpenTts: () -> Unit = {},
     vm: SettingsViewModel = viewModel(),
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -80,10 +94,44 @@ fun SettingsScreen(
     val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val draft = state.draft
-    val enabled = state.loaded && !state.saving
+    val enabled = state.loaded && !state.saving && !state.backupBusy
     var showToken by remember { mutableStateOf(false) }
+    var showExportDialog by remember { mutableStateOf(false) }
+    var exportPassword by remember { mutableStateOf("") }
+    var showExportPassword by remember { mutableStateOf(false) }
+    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
+    var unlockPassword by remember { mutableStateOf("") }
+    var showUnlockPassword by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = state.saving) { }
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        val password = pendingExportPassword
+        pendingExportPassword = null
+        if (uri != null) {
+            val appVersion = runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+            }.getOrDefault("")
+            vm.exportBackup(uri, password, appVersion)
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            vm.inspectBackup(uri)
+        }
+    }
+
+    LaunchedEffect(state.pendingEncryptedBackup) {
+        if (state.pendingEncryptedBackup == null) {
+            unlockPassword = ""
+            showUnlockPassword = false
+        }
+    }
+
+    BackHandler(enabled = state.saving || state.backupBusy) { }
     LaunchedEffect(state.saved) { if (state.saved) onBack() }
 
     Scaffold(
@@ -221,6 +269,85 @@ fun SettingsScreen(
                     enabled = enabled,
                     onClick = onOpenOss,
                 )
+                HorizontalDivider(
+                    color = scheme.outlineVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+                SettingsNavRow(
+                    icon = Icons.AutoMirrored.Filled.VolumeUp,
+                    title = "语音朗读（TTS）",
+                    subtitle = state.ttsSummary,
+                    enabled = enabled,
+                    onClick = onOpenTts,
+                )
+            }
+
+            // Section 2.5: Backup & Restore
+            SettingsGroupCard(title = "备份与还原") {
+                Text(
+                    text = "导出或还原全部设置（服务器连接、OSS 存储、语音朗读、后台同步及各会话自动朗读状态）。导出可选口令加密，不包含聊天记录与临时缓存。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        enabled = enabled,
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = {
+                            vm.clearBackupMessages()
+                            exportPassword = ""
+                            showExportPassword = false
+                            showExportDialog = true
+                        },
+                    ) {
+                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("导出备份 (ZIP)")
+                    }
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        enabled = enabled,
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = {
+                            vm.clearBackupMessages()
+                            importLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+                        },
+                    ) {
+                        Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("导入还原 (ZIP)")
+                    }
+                }
+                state.backupNotice?.let { notice ->
+                    Surface(
+                        color = semantic.successContainer,
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(
+                            text = notice,
+                            color = semantic.onSuccessContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth().padding(10.dp),
+                        )
+                    }
+                }
+                state.backupError?.let { error ->
+                    Surface(
+                        color = scheme.errorContainer,
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(
+                            text = error,
+                            color = scheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth().padding(10.dp),
+                        )
+                    }
+                }
             }
 
             // Section 3: Background & System permissions
@@ -315,6 +442,8 @@ fun SettingsScreen(
                 }
             }
 
+            ScheduleNotificationSettings(state.scheduleAlerts, enabled, vm::scheduleAlertsChanged)
+
             // Section 4: Tool Permissions
             SettingsGroupCard(title = "工具权限") {
                 Row(
@@ -342,6 +471,205 @@ fun SettingsScreen(
                     color = scheme.onSurfaceVariant,
                 )
             }
+        }
+    }
+
+    if (showExportDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!state.backupBusy) showExportDialog = false },
+            shape = RoundedCornerShape(20.dp),
+            containerColor = scheme.surfaceContainerLow,
+            title = { Text("导出全部设置备份") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = exportPassword,
+                        onValueChange = { exportPassword = it },
+                        label = { Text("备份加密密码（可选）") },
+                        visualTransformation = if (showExportPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showExportPassword = !showExportPassword }) {
+                                Icon(
+                                    imageVector = if (showExportPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showExportPassword) "隐藏密码" else "显示密码",
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = "填写密码将以 AES-256-GCM 加密备份凭据；留空则导出明文 JSON，请妥善保管切勿公开分享。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingExportPassword = exportPassword.takeIf { it.isNotEmpty() }
+                        showExportDialog = false
+                        exportLauncher.launch(SettingsBackup.defaultBackupFileName())
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text("选择保存位置") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExportDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
+    state.pendingEncryptedBackup?.let {
+        AlertDialog(
+            onDismissRequest = { vm.dismissBackupDialogs() },
+            shape = RoundedCornerShape(20.dp),
+            containerColor = scheme.surfaceContainerLow,
+            title = { Text("输入备份密码") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "该备份文件已加密，请输入导出时设置的密码以预览内容。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = unlockPassword,
+                        onValueChange = { unlockPassword = it },
+                        enabled = !state.backupBusy,
+                        label = { Text("备份密码") },
+                        visualTransformation = if (showUnlockPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showUnlockPassword = !showUnlockPassword }) {
+                                Icon(
+                                    imageVector = if (showUnlockPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showUnlockPassword) "隐藏密码" else "显示密码",
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    state.unlockError?.let { err ->
+                        Text(err, color = scheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !state.backupBusy && unlockPassword.isNotEmpty(),
+                    onClick = { vm.unlockBackup(unlockPassword) },
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text(if (state.backupBusy) "解密中…" else "解密预览") }
+            },
+            dismissButton = {
+                TextButton(enabled = !state.backupBusy, onClick = vm::dismissBackupDialogs) { Text("取消") }
+            },
+        )
+    }
+
+    state.pendingRestore?.let { pending ->
+        val exportedTime = remember(pending.manifest.exportedAtMillis) {
+            formatBackupTimestamp(pending.manifest.exportedAtMillis)
+        }
+        val summaryLines = remember(pending.payload) { pending.payload.summaryLines() }
+        AlertDialog(
+            onDismissRequest = { vm.dismissBackupDialogs() },
+            shape = RoundedCornerShape(20.dp),
+            containerColor = scheme.surfaceContainerLow,
+            title = { Text("确认覆盖还原设置？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "导出时间：$exportedTime · ${if (pending.manifest.encrypted) "加密备份" else "明文备份"}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = scheme.primary,
+                    )
+                    summaryLines.forEach { line ->
+                        Text(
+                            text = "• $line",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurface,
+                        )
+                    }
+                    Text(
+                        text = "确认后将覆盖当前设备上的对应设置；若服务器连接变化将自动重新同步。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !state.backupBusy,
+                    onClick = vm::confirmRestore,
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text(if (state.backupBusy) "还原中…" else "确认还原") }
+            },
+            dismissButton = {
+                TextButton(enabled = !state.backupBusy, onClick = vm::dismissBackupDialogs) { Text("取消") }
+            },
+        )
+    }
+}
+
+private val BACKUP_DISPLAY_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+    .withZone(ZoneId.systemDefault())
+
+private fun formatBackupTimestamp(millis: Long): String = runCatching {
+    BACKUP_DISPLAY_TIME_FORMAT.format(Instant.ofEpochMilli(millis))
+}.getOrDefault("未知时间")
+
+@Composable
+private fun ScheduleNotificationSettings(checked: Boolean, enabled: Boolean, onToggle: (Boolean) -> Unit) {
+    val context = LocalContext.current
+    val notifications = remember(context) { TaskNotifications(context.applicationContext) }
+    var allowed by remember { mutableStateOf(notifications.scheduleEnabled()) }
+    LifecycleResumeEffect(notifications) {
+        allowed = notifications.scheduleEnabled()
+        onPauseOrDispose { }
+    }
+    SettingsGroupCard(title = "定时任务通知") {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("在通知栏提醒我", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = checked, onCheckedChange = onToggle, enabled = enabled)
+        }
+        val blocked = checked && !allowed
+        Text(
+            when {
+                blocked -> "系统通知已关闭。请允许 DeerFlow 发送通知，并开启「定时任务通知」渠道。"
+                !checked -> "已关闭本机提醒和定期补查。原会话仍会同步，桌面端不受影响。"
+                else -> "发回会话的任务有新结果时提醒。连接中及时接收，断开后由系统约每 15 分钟联网补查，省电模式下可能延迟。"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = if (blocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(
+                modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp),
+                onClick = {
+                    val intent = if (context.getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled()) {
+                        Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_CHANNEL_ID, TaskNotifications.SCHEDULE_CHANNEL)
+                    } else Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    try {
+                        context.startActivity(intent.putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "请在系统设置中打开 DeerFlow 通知", Toast.LENGTH_SHORT).show()
+                    }
+                },
+            ) { Text("提醒方式") }
+            OutlinedButton(
+                modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp),
+                enabled = enabled && checked && allowed,
+                onClick = {
+                    val posted = runCatching { notifications.testSchedule() }.getOrDefault(false)
+                    if (!posted) Toast.makeText(context, "发送失败，请检查通知权限", Toast.LENGTH_SHORT).show()
+                },
+            ) { Text("发送测试通知") }
         }
     }
 }

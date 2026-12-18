@@ -15,7 +15,19 @@ import kotlinx.serialization.json.Json
 import kotlin.coroutines.coroutineContext
 
 @Serializable
-data class DraftAttachment(val uri: String, val displayName: String, val mimeType: String? = null, val sizeBytes: Long? = null, val uploadToOss: Boolean = false)
+data class DraftAttachment(
+    val uri: String,
+    val displayName: String,
+    val mimeType: String? = null,
+    val sizeBytes: Long? = null,
+    val uploadToOss: Boolean = DEFAULT_UPLOAD_TO_OSS,
+) {
+    companion object {
+        const val DEFAULT_UPLOAD_TO_OSS = true
+        fun targetUploadToOss(existing: List<DraftAttachment>): Boolean =
+            existing.firstOrNull()?.uploadToOss ?: DEFAULT_UPLOAD_TO_OSS
+    }
+}
 
 @Serializable
 data class ComposerDraft(val text: String = "", val attachments: List<DraftAttachment> = emptyList())
@@ -23,7 +35,7 @@ data class ComposerDraft(val text: String = "", val attachments: List<DraftAttac
 /** A local draft never authorizes a send. Each profile/thread has a separate atomic file. */
 class ComposerDraftStore(private val directory: File) {
     private val mutex = Mutex()
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private fun file(key: String): File {
         val name = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }

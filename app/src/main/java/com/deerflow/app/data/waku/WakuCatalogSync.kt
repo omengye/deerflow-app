@@ -33,6 +33,12 @@ object WakuCatalogSync {
         lastReplyAt = (summary["last_reply_at"] as? JsonPrimitive)?.longOrNull,
     )
 
+    // A desktop schedule appends an assistant message without a runtime event or rewind.
+    fun hasNewerIdleReply(local: JsonObject?, summary: JsonObject?): Boolean =
+        local != null && summary != null &&
+            local.string("status") !in BUSY_STATUSES && summary.string("status") !in BUSY_STATUSES &&
+            summary.long("last_reply_at") > local.long("last_reply_at")
+
     fun sessionsToSync(
         selectedId: String,
         previousCatalog: Map<String, JsonObject>,
@@ -54,7 +60,15 @@ object WakuCatalogSync {
                 }
                 continue
             }
-            if (attached) continue
+            if (attached) {
+                if (isLiveUpdate && syncedFingerprints[id] != fp &&
+                    previousCatalog[id]?.long("last_reply_at") != fp.lastReplyAt &&
+                    snapshot?.pendingCommands?.isEmpty() == true && snapshot.pendingHistory == null &&
+                    hasNewerIdleReply(snapshot.session, summary)) {
+                    targets += SyncTarget(id, forceHydrate = true)
+                }
+                continue
+            }
             if (syncedFingerprints[id] == fp) continue
             if (fp.status in BUSY_STATUSES) {
                 targets += SyncTarget(id, forceHydrate = false)

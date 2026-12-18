@@ -14,6 +14,7 @@ data class BackgroundConnectionState(
     val serviceActive: Boolean = false,
     val graceActive: Boolean = false,
     val pauseReason: String? = null,
+    val pausedByUser: Boolean = false,
 ) {
     val keepConnected: Boolean get() = visible || (pauseReason == null && (serviceActive || graceActive))
 }
@@ -37,7 +38,7 @@ class BackgroundConnectionPolicy(
         if (old.visible == visible) return@synchronized
         val ticket = ++generation
         graceJob?.cancel()
-        mutableState.value = if (visible) old.copy(visible = true, graceActive = false, pauseReason = null)
+        mutableState.value = if (visible) old.copy(visible = true, graceActive = false, pauseReason = null, pausedByUser = false)
             else old.copy(visible = false, graceActive = old.pauseReason == null)
         if (!visible && old.pauseReason == null) {
             graceJob = scope.launch {
@@ -72,10 +73,11 @@ class BackgroundConnectionPolicy(
     }
 
     /** Pause only the subscription; execution/cancel commands are deliberately outside this policy. */
-    fun pause(reason: String) = synchronized(lock) {
+    fun pause(reason: String, byUser: Boolean = false) = synchronized(lock) {
         ++generation
         graceJob?.cancel()
-        mutableState.value = mutableState.value.copy(graceActive = false, pauseReason = reason)
+        val old = mutableState.value
+        mutableState.value = old.copy(graceActive = false, pauseReason = reason, pausedByUser = old.pausedByUser || byUser)
     }
 }
 

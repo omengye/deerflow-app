@@ -98,6 +98,65 @@ class WakuProjectionTest {
         assertEquals("working", done.session["status"]!!.jsonPrimitive.content)
     }
 
+    @Test fun userInputResolvedClearsCommandAndResumesWorkingWhenAllQuestionsResolved() {
+        val first = reduce(initial, 1, "userInputRequested", buildJsonObject { put("requestId", "q1") })
+        val second = reduce(first, 2, "userInputRequested", buildJsonObject { put("requestId", "q2") })
+        fun pending(id: String) = buildJsonObject { put("kind", "respondUserInput"); put("targetRequestId", id); put("state", "accepted") }
+        val before = second.copy(pendingCommands = listOf(pending("q1"), pending("q2")))
+        val resolvedFirst = reduce(before, 3, "userInputResolved", buildJsonObject { put("requestId", "q1") })
+        assertEquals(listOf("q2"), resolvedFirst.userInputs.map { it["requestId"]!!.jsonPrimitive.content })
+        assertEquals(listOf(pending("q2")), resolvedFirst.pendingCommands)
+        assertEquals("waiting", resolvedFirst.session["status"]!!.jsonPrimitive.content)
+        val done = reduce(resolvedFirst, 4, "userInputResolved", buildJsonObject { put("requestId", "q2") })
+        assertTrue(done.userInputs.isEmpty())
+        assertTrue(done.pendingCommands.isEmpty())
+        assertEquals("working", done.session["status"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun resolvedEventsResumeWorkingEvenAfterOptimisticLocalCardRemoval() {
+        val started = reduce(reduce(initial, 1, "promptSubmitted", prompt("turn", "user", "work")), 2, "turnStarted")
+        val waitingPermission = reduce(started, 3, "permission", buildJsonObject { put("requestId", "p1") })
+        assertTrue(waitingPermission.interactionsVerified)
+        val optimisticPermission = waitingPermission.copy(
+            permissions = emptyList(),
+            pendingCommands = listOf(buildJsonObject { put("kind", "respond"); put("targetRequestId", "p1"); put("state", "accepted") }),
+        )
+        val resolvedPermission = reduce(optimisticPermission, 4, "permissionResolved", buildJsonObject { put("requestId", "p1") })
+        assertTrue(resolvedPermission.pendingCommands.isEmpty())
+        assertEquals("working", resolvedPermission.session["status"]!!.jsonPrimitive.content)
+
+        val waitingQuestion = reduce(started, 3, "userInputRequested", buildJsonObject { put("requestId", "q1") })
+        assertTrue(waitingQuestion.interactionsVerified)
+        val optimisticQuestion = waitingQuestion.copy(
+            userInputs = emptyList(),
+            pendingCommands = listOf(buildJsonObject { put("kind", "respondUserInput"); put("targetRequestId", "q1"); put("state", "accepted") }),
+        )
+        val resolvedQuestion = reduce(optimisticQuestion, 4, "userInputResolved", buildJsonObject { put("requestId", "q1") })
+        assertTrue(resolvedQuestion.pendingCommands.isEmpty())
+        assertEquals("working", resolvedQuestion.session["status"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun reasoningAndActivityResumeWorkingOnlyWhenNoPendingInteractionsRemain() {
+        var state = reduce(initial, 1, "promptSubmitted", prompt("turn", "user", "work"))
+        state = reduce(state, 2, "turnStarted")
+        state = reduce(state, 3, "permission", buildJsonObject { put("requestId", "p1") })
+        assertEquals("waiting", state.session["status"]!!.jsonPrimitive.content)
+
+        state = reduce(state, 4, "reasoningDelta", JsonPrimitive("thinking while waiting"))
+        state = reduce(state, 5, "activity", tool("call-1", "Read file", complete = false))
+        assertEquals("waiting", state.session["status"]!!.jsonPrimitive.content)
+
+        val afterOptimisticClear = state.copy(permissions = emptyList())
+        val resumedByReasoning = reduce(afterOptimisticClear, 6, "reasoningDelta", JsonPrimitive("resumed"))
+        assertEquals("working", resumedByReasoning.session["status"]!!.jsonPrimitive.content)
+
+        val resumedByExistingActivity = reduce(afterOptimisticClear, 6, "activity", tool("call-1", "Read file", complete = true))
+        assertEquals("working", resumedByExistingActivity.session["status"]!!.jsonPrimitive.content)
+
+        val resumedByNewActivity = reduce(afterOptimisticClear, 6, "activity", tool("call-2", "Run command", complete = false))
+        assertEquals("working", resumedByNewActivity.session["status"]!!.jsonPrimitive.content)
+    }
+
     @Test fun replayDoesNotDuplicateIdenticalTextButDistinctEventsDo() {
         var state = reduce(initial, 1, "promptSubmitted", prompt("turn", "message", "hello"))
         state = reduce(state, 2, "turnStarted")

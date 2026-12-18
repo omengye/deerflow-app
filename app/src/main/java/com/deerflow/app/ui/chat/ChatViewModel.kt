@@ -9,14 +9,31 @@ import com.deerflow.app.data.PendingAttachment
 import com.deerflow.app.data.drafts.ComposerDraft
 import com.deerflow.app.data.drafts.ComposerDraftStore
 import com.deerflow.app.data.drafts.DraftAttachment
+import com.deerflow.app.data.schedule.ScheduleAlert
+import com.deerflow.app.data.schedule.ScheduleView
+import com.deerflow.app.data.settings.SettingsStore
+import com.deerflow.app.data.tts.TtsAudioCache
+import com.deerflow.app.data.tts.TtsClient
+import com.deerflow.app.data.tts.TtsPhase
+import com.deerflow.app.data.tts.TtsPlaybackManager
+import com.deerflow.app.data.tts.TtsPlaybackState
+import com.deerflow.app.data.tts.TtsSettings
+import com.deerflow.app.data.tts.TtsTextSanitizer
+import com.deerflow.app.domain.BlockKind
+import com.deerflow.app.domain.ConversationState
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -36,6 +53,10 @@ data class ThreadDeletionState(val threadId: String, val profileKey: String, val
 
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val repo = ConversationRepository.get(app)
+    private val settingsStore = SettingsStore(app)
+    private val ttsCache = TtsAudioCache(TtsPlaybackManager.defaultCacheDir(app))
+    private val ttsClient = TtsClient(ttsCache)
+    private val ttsManager = TtsPlaybackManager(app, viewModelScope, ttsClient)
     private val draftStore = ComposerDraftStore(File(app.filesDir, "composer_drafts"))
     private val mutableComposer = MutableStateFlow(ComposerState())
     val composer = mutableComposer.asStateFlow()
@@ -44,9 +65,42 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val loading = mutableSetOf<String>()
     private val saves = mutableMapOf<String, Job>()
     private val revisions = mutableMapOf<String, Long>()
+    private var isForeground = false
+    private val dismissedAutoReadBlocks = mutableSetOf<String>()
+    private val knownBlockKeysByThread = mutableMapOf<String, MutableSet<String>>()
+
+    val ttsSettings: StateFlow<TtsSettings> = settingsStore.ttsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, TtsSettings())
+    val ttsPlayback: StateFlow<TtsPlaybackState> = ttsManager.state
+    private val autoReadThreads: StateFlow<Set<String>> = settingsStore.autoReadThreadsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+    val autoReadEnabled: StateFlow<Boolean> = combine(
+        repo.profileKey,
+        repo.state,
+        autoReadThreads,
+        ttsSettings,
+    ) { profile, conv, enabledThreads, settings ->
+        settings.isReady && profile.isNotBlank() && threadAutoReadKey(profile, conv.threadId) in enabledThreads
+    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    init {
+        viewModelScope.launch {
+            combine(repo.state, ttsSettings, autoReadEnabled) { conv, settings, autoRead ->
+                Triple(conv, settings, autoRead)
+            }.collect { (conv, settings, autoRead) ->
+                handleConversationTtsUpdate(conv, settings, autoRead)
+            }
+        }
+    }
     val state = repo.state
     val threads = repo.threads
     val runningThreadIds = repo.runningThreadIds
+    val scheduleChatTarget = repo.scheduleChatTarget
+    val unreadScheduleThreads = repo.unreadScheduleThreads
+    val unreadScheduleHistory = repo.unreadScheduleHistory
+    val scheduleAlerts = repo.scheduleAlerts
+    fun setScheduleView(view: ScheduleView) = repo.setScheduleView(view)
+    suspend fun scheduleThread(alert: ScheduleAlert) = repo.scheduleThread(alert)
     val artifactHeaders = repo.artifactHeaders
     val taskFiles = repo.taskFiles
     fun refreshArtifacts() = repo.refreshArtifacts()
@@ -109,8 +163,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
             return
         }
-        val existing = mutableComposer.value.drafts[key]?.attachments.orEmpty().map { PendingAttachment(Uri.parse(it.uri), it.displayName, it.mimeType, it.sizeBytes, it.uploadToOss) }
-        updateDraftAttachments(key, existing + attachments.map { it.copy(uploadToOss = existing.firstOrNull()?.uploadToOss ?: false) })
+        val existingDrafts = mutableComposer.value.drafts[key]?.attachments.orEmpty()
+        val targetUploadToOss = DraftAttachment.targetUploadToOss(existingDrafts)
+        val existing = existingDrafts.map { PendingAttachment(Uri.parse(it.uri), it.displayName, it.mimeType, it.sizeBytes, it.uploadToOss) }
+        updateDraftAttachments(key, existing + attachments.map { it.copy(uploadToOss = targetUploadToOss) })
     }
     fun setDraftOss(key: String, useOss: Boolean) {
         val files = mutableComposer.value.drafts[key]?.attachments.orEmpty()
@@ -164,6 +220,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (draftKey != null && (key !in composer.loaded || key in composer.errors || key in composer.checkingAttachments || composer.unavailable[key].orEmpty().isNotEmpty())) return false
         val revision = revisions[key] ?: 0
         mutableComposer.value = composer.copy(submitting = composer.submitting + key)
+        stopTts(dismissCurrentBlock = true)
         try {
             val job = repo.send(text, attachments) {
                 viewModelScope.launch {
@@ -180,9 +237,36 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
         return true
     }
-    fun cancel() = repo.cancel()
-    fun newThread() = repo.newThread()
-    fun selectThread(id: String) = repo.selectThread(id)
+    fun cancel() {
+        stopTts(dismissCurrentBlock = true)
+        repo.cancel()
+    }
+    fun newThread() {
+        stopTts(dismissCurrentBlock = true)
+        repo.newThread()
+    }
+    fun selectThread(id: String, notificationProfile: String? = null) {
+        if (id != state.value.threadId) {
+            stopTts(dismissCurrentBlock = true)
+        }
+        repo.selectThread(id, notificationProfile)
+    }
+    suspend fun openScheduledSession(
+        nativeSessionId: String,
+        scheduleName: String,
+        workspace: String,
+        approval: String,
+        dueIso: String,
+    ): String {
+        stopTts(dismissCurrentBlock = true)
+        return repo.openScheduledSession(
+            nativeSessionId = nativeSessionId,
+            scheduleName = scheduleName,
+            workspace = workspace,
+            approval = approval,
+            dueIso = dueIso,
+        )
+    }
     fun renameThread(id: String, newTitle: String) = repo.renameThread(id, newTitle)
     fun restorePendingToDraft(draftKey: String? = null) {
         val threadId = state.value.threadId
@@ -211,6 +295,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun deleteThread(id: String) {
         if (mutableDeletion.value?.inProgress == true) return
+        stopTts(dismissCurrentBlock = true)
         val targetProfile = profileKey.value
         val pending = ThreadDeletionState(id, targetProfile)
         mutableDeletion.value = pending
@@ -218,6 +303,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 repo.deleteThread(id, targetProfile)
                 clearDraft(targetProfile + "|" + id)
+                settingsStore.removeThreadAutoRead(threadAutoReadKey(targetProfile, id))
                 mutableDeletion.value = null
             } catch (cancelled: CancellationException) {
                 mutableDeletion.value = pending.copy(error = "连接已改变，删除结果尚未确认，请重新同步后核对")
@@ -231,7 +317,161 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (mutableDeletion.value?.inProgress != true) mutableDeletion.value = null
     }
     fun refresh() = repo.refresh()
-    fun setForeground(value: Boolean) { if (!value) flushDrafts(); repo.setForeground(value) }
+    fun setForeground(value: Boolean) {
+        isForeground = value
+        if (!value) {
+            flushDrafts()
+            stopTts(dismissCurrentBlock = false)
+        }
+        repo.setForeground(value)
+    }
+
+    fun toggleAutoRead(): Boolean {
+        val settings = ttsSettings.value
+        val profile = profileKey.value
+        val threadId = state.value.threadId
+        if (!settings.isReady || profile.isBlank()) return false
+
+        val key = threadAutoReadKey(profile, threadId)
+        val next = !autoReadEnabled.value
+        viewModelScope.launch {
+            settingsStore.setThreadAutoRead(key, next)
+        }
+
+        if (!next) {
+            stopTts(dismissCurrentBlock = true)
+        } else if (isForeground && state.value.running) {
+            val conv = state.value
+            val lastBlock = conv.blocks.lastOrNull()
+            val alreadyActive = ttsManager.state.value.let {
+                it.isActive && it.phase != TtsPhase.ERROR &&
+                    it.threadId == conv.threadId && it.blockKey == lastBlock?.key
+            }
+            if (lastBlock != null &&
+                lastBlock.kind == BlockKind.ASSISTANT &&
+                TtsTextSanitizer.hasSpeakableContent(lastBlock.content) &&
+                !alreadyActive
+            ) {
+                knownBlockKeysByThread.getOrPut(conv.threadId) { mutableSetOf() }.add(lastBlock.key)
+                dismissedAutoReadBlocks.remove("${conv.threadId}|${lastBlock.key}")
+                ttsManager.readBlock(
+                    threadId = conv.threadId,
+                    blockKey = lastBlock.key,
+                    markdown = lastBlock.content,
+                    isStreaming = true,
+                    settings = settings,
+                    isAuto = true,
+                )
+            }
+        }
+        return next
+    }
+
+    private fun threadAutoReadKey(profile: String, threadId: String): String = "$profile|$threadId"
+
+    fun toggleReadBlock(blockKey: String, content: String, isStreaming: Boolean) {
+        val threadId = state.value.threadId
+        val active = ttsPlayback.value
+        if (active.isActive && active.phase != TtsPhase.ERROR &&
+            active.threadId == threadId && active.blockKey == blockKey
+        ) {
+            stopTts(dismissCurrentBlock = true)
+            return
+        }
+        val settings = ttsSettings.value
+        if (!settings.isReady) return
+        knownBlockKeysByThread.getOrPut(threadId) { mutableSetOf() }.add(blockKey)
+        dismissedAutoReadBlocks.remove("$threadId|$blockKey")
+        ttsManager.readBlock(
+            threadId = threadId,
+            blockKey = blockKey,
+            markdown = content,
+            isStreaming = isStreaming,
+            settings = settings,
+            isAuto = false,
+        )
+    }
+
+    fun togglePauseResumeTts() {
+        ttsManager.togglePauseResume()
+    }
+
+    fun stopTts(dismissCurrentBlock: Boolean = true) {
+        val active = ttsPlayback.value
+        if (dismissCurrentBlock && active.threadId != null && active.blockKey != null) {
+            dismissedAutoReadBlocks.add("${active.threadId}|${active.blockKey}")
+            knownBlockKeysByThread.getOrPut(active.threadId) { mutableSetOf() }.add(active.blockKey)
+        }
+        ttsManager.stop()
+    }
+
+    private fun handleConversationTtsUpdate(
+        conv: ConversationState,
+        settings: TtsSettings,
+        autoRead: Boolean,
+    ) {
+        val threadId = conv.threadId
+        val knownKeys = knownBlockKeysByThread.getOrPut(threadId) {
+            conv.blocks.mapTo(mutableSetOf()) { it.key }
+        }
+
+        val currentPlayback = ttsManager.state.value
+        if (!settings.isReady || currentPlayback.provider != settings.provider) {
+            if (currentPlayback.isActive) ttsManager.stop()
+        } else if (currentPlayback.isActive && currentPlayback.isFollowingStream) {
+            if (currentPlayback.threadId != threadId) {
+                ttsManager.stop()
+            } else {
+                val target = conv.blocks.firstOrNull { it.key == currentPlayback.blockKey }
+                if (target == null) {
+                    ttsManager.stop()
+                } else {
+                    val stillStreaming = conv.running && conv.blocks.lastOrNull()?.key == target.key
+                    ttsManager.onBlockUpdated(
+                        threadId = threadId,
+                        blockKey = target.key,
+                        markdown = target.content,
+                        isStreaming = stillStreaming,
+                    )
+                }
+            }
+        }
+
+        if (!conv.running) {
+            knownKeys.addAll(conv.blocks.map { it.key })
+            return
+        }
+
+        if (isForeground && settings.isReady && autoRead) {
+            val lastBlock = conv.blocks.lastOrNull()
+            if (lastBlock != null &&
+                lastBlock.kind == BlockKind.ASSISTANT &&
+                TtsTextSanitizer.hasSpeakableContent(lastBlock.content)
+            ) {
+                val blockId = "$threadId|${lastBlock.key}"
+                val alreadyActive = ttsManager.state.value.let {
+                    it.isActive && it.threadId == threadId && it.blockKey == lastBlock.key
+                }
+                if (lastBlock.key !in knownKeys && blockId !in dismissedAutoReadBlocks && !alreadyActive) {
+                    knownKeys.add(lastBlock.key)
+                    ttsManager.readBlock(
+                        threadId = threadId,
+                        blockKey = lastBlock.key,
+                        markdown = lastBlock.content,
+                        isStreaming = true,
+                        settings = settings,
+                        isAuto = true,
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        ttsManager.release()
+        super.onCleared()
+    }
+
     fun respondCredential(requestId: String, sealed: kotlinx.serialization.json.JsonObject) = repo.respondCredential(requestId, sealed)
     fun respondPermission(requestId: String, optionId: String) = repo.respondPermission(requestId, optionId)
     fun respondUserInput(requestId: String, answers: JsonArray) = repo.respondUserInput(requestId, answers)
