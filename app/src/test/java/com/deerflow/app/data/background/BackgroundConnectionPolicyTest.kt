@@ -8,6 +8,22 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BackgroundConnectionPolicyTest {
+    @Test fun speechKeepsOnlyTheLiveSubscriptionAndRespectsExplicitPause() = runTest {
+        val policy = BackgroundConnectionPolicy(backgroundScope, 50)
+        policy.setVisible(true)
+        policy.followSpeech(true)
+        policy.setVisible(false)
+        advanceTimeBy(100)
+        assertTrue(policy.state.value.keepConnected)
+        policy.followSpeech(false)
+        assertFalse(policy.state.value.keepConnected)
+        policy.followSpeech(true)
+        policy.pause("paused", byUser = true)
+        assertFalse(policy.state.value.keepConnected)
+        policy.followSpeech(false)
+        assertTrue(policy.state.value.pausedByUser)
+    }
+
     @Test fun coldProcessDoesNotConnectUntilUserOpensApp() = runTest {
         val owner = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(testScheduler))
         try {

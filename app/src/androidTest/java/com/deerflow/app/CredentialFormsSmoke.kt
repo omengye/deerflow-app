@@ -69,16 +69,16 @@ internal fun runCredentialFormsSmoke(test: Instrumentation) {
     }
 }
 
-private fun Instrumentation.tapLabel(label: String) {
+internal fun Instrumentation.tapLabel(label: String) {
     val button = waitForNodes { nodes ->
-        nodes.firstOrNull { it.text?.toString() == label }?.let { text ->
+        nodes.firstOrNull { it.text?.toString() == label || it.contentDescription?.toString() == label }?.let { text ->
             generateSequence(text) { it.parent }.firstOrNull { it.isClickable && it.isEnabled }
         }
     }
     check(button.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "button did not accept click" }
 }
 
-private fun <T> Instrumentation.waitForNodes(select: (List<AccessibilityNodeInfo>) -> T?): T {
+internal fun <T> Instrumentation.waitForNodes(select: (List<AccessibilityNodeInfo>) -> T?): T {
     val deadline = SystemClock.elapsedRealtime() + 12000
     fun collect(node: AccessibilityNodeInfo, nodes: MutableList<AccessibilityNodeInfo>) {
         nodes.add(node)
@@ -90,5 +90,5 @@ private fun <T> Instrumentation.waitForNodes(select: (List<AccessibilityNodeInfo
         }
         SystemClock.sleep(100)
     }
-    error("expected approval UI not available")
+    error("expected UI not available")
 }

@@ -32,6 +32,7 @@ data class SettingsUiState(
     val keepBackgroundConnection: Boolean = false,
     val scheduleAlerts: Boolean = true,
     val ttsSummary: String = "未配置",
+    val asrSummary: String = "未配置",
     val loaded: Boolean = false,
     val saving: Boolean = false,
     val saveError: String? = null,
@@ -66,6 +67,16 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             store.scheduleAlertsFlow.collect { enabled ->
                 mutableState.update { it.copy(scheduleAlerts = enabled) }
+            }
+        }
+        viewModelScope.launch {
+            store.asrFlow.collect { asr ->
+                val label = when {
+                    asr.isReady -> asr.model.label
+                    asr.apiKey.isBlank() -> "配置百炼模型和 API Key"
+                    else -> "已关闭"
+                }
+                mutableState.update { it.copy(asrSummary = label) }
             }
         }
         viewModelScope.launch {

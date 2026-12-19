@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.deerflow.app.data.oss.S3Settings
 import com.deerflow.app.data.tts.TtsSettings
+import com.deerflow.app.data.asr.AsrSettings
 import kotlinx.serialization.json.Json
 
 private val Context.dataStore by preferencesDataStore(
@@ -67,6 +68,7 @@ data class AppSettings(
 class SettingsStore(private val context: Context) {
     private val ossCipherKey = stringPreferencesKey("oss_credentials_encrypted_v1")
     private val ttsCipherKey = stringPreferencesKey("tts_settings_encrypted_v1")
+    private val asrCipherKey = stringPreferencesKey("asr_settings_encrypted_v1")
     private val autoReadThreadsKey = stringSetPreferencesKey("tts_auto_read_threads_v1")
     private val ttsJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val endpointKey = stringPreferencesKey("endpoint")
@@ -137,6 +139,21 @@ class SettingsStore(private val context: Context) {
     }.distinctUntilChanged()
 
     suspend fun currentTts(): TtsSettings = ttsFlow.first()
+
+    // Independent of the Waku connection and of both formats of settings backup.
+    val asrFlow: Flow<AsrSettings> = context.dataStore.data.map { it[asrCipherKey] }
+        .distinctUntilChanged().map { encrypted ->
+            if (encrypted == null) AsrSettings() else runCatching {
+                Json.decodeFromString(AsrSettings.serializer(), TokenCipher.decrypt(encrypted)).normalized()
+            }.getOrDefault(AsrSettings())
+        }
+
+    suspend fun saveAsr(settings: AsrSettings) {
+        val normalized = settings.normalized()
+        require(normalized.validationError == null)
+        val encrypted = TokenCipher.encrypt(Json.encodeToString(AsrSettings.serializer(), normalized))
+        context.dataStore.edit { it[asrCipherKey] = encrypted }
+    }
 
     suspend fun saveTts(settings: TtsSettings) {
         val normalized = settings.normalized()

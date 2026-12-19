@@ -56,6 +56,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -133,7 +134,8 @@ class TtsSettingsViewModel(app: Application) : AndroidViewModel(app) {
         edit { it.withProvider(provider) }
     }
 
-    private fun stopTestVoice() {
+    fun stopTestVoice() {
+        if (!mutableState.value.testing) return
         previewGeneration++
         player.stop()
         mutableState.value = mutableState.value.copy(testing = false, notice = null)
@@ -233,6 +235,7 @@ fun TtsSettingsScreen(
     var showApiKey by remember(draft.provider) { mutableStateOf(false) }
 
     BackHandler { if (!state.saving) onBack() }
+    LifecycleResumeEffect(vm) { onPauseOrDispose { vm.stopTestVoice() } }
     LaunchedEffect(state.saved) {
         if (state.saved) {
             vm.savedHandled()
@@ -304,6 +307,23 @@ fun TtsSettingsScreen(
                         Switch(
                             checked = draft.enabled,
                             onCheckedChange = { checked -> vm.edit { it.copy(enabled = checked) } },
+                            enabled = enabled,
+                        )
+                    }
+                    HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.6f))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("后台继续朗读", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                "锁屏或切换应用后继续读完当前回复，可在锁屏和通知栏控制播放。后台不会主动朗读其他会话。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = draft.backgroundPlayback,
+                            onCheckedChange = { checked -> vm.edit { it.copy(backgroundPlayback = checked) } },
                             enabled = enabled,
                         )
                     }

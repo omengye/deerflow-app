@@ -191,7 +191,8 @@ object WakuProjection {
     fun display(snapshot: WakuSnapshot, localMessages: List<JsonObject> = emptyList()): ConversationState {
         val session = snapshot.session
         val messages = session.objects("messages")
-        val turns = session.objects("turns").mapIndexedNotNull { index, turn -> turn.text("id")?.let { it to (index + 1) } }.toMap()
+        val turnRows = session.objects("turns")
+        val turns = turnRows.mapIndexedNotNull { index, turn -> turn.text("id")?.let { it to (index + 1) } }.toMap()
         val blocks = mutableListOf<DisplayBlock>()
         val transcript = session.objects("transcript_blocks")
         fun appendWork(after: Int) {
@@ -237,7 +238,8 @@ object WakuProjection {
             val submitted = snapshot.sentMessages[id]
             blocks += DisplayBlock("waku:message:$id", kind, if (role == "user") "You" else "Assistant",
                 submitted?.text ?: message.text("display_content") ?: message.text("content").orEmpty(), messageId = id,
-                turnIndex = turns[message.text("turn_id")], attachments = submitted?.attachments.orEmpty())
+                turnIndex = turns[message.text("turn_id")], attachments = submitted?.attachments.orEmpty(),
+                turnId = message.text("turn_id"), streaming = message.flag("streaming"))
             history += ChatMessage(role = role, id = message.text("id"),
                 content = JsonPrimitive(message.text("display_content") ?: message.text("content").orEmpty()))
         }
@@ -255,7 +257,8 @@ object WakuProjection {
         val status = session.text("status") ?: "idle"
         return ConversationState(threadId = session.text("id").orEmpty(), status = status,
             running = status in setOf("connecting", "working", "waiting", "background"), blocks = blocks,
-            history = history)
+            history = history, activeTurnId = turnRows.lastOrNull()?.takeIf { it.text("status") == "running" }?.text("id"),
+            waitingForInput = status == "waiting" || snapshot.permissions.isNotEmpty() || snapshot.userInputs.isNotEmpty())
     }
 
     private class MutableProjection(session: JsonObject, val now: Long, val eventKey: String) {

@@ -10,7 +10,7 @@ Android 直接实现当前 `deerflow-api` 分支的 Waku v12 客户端，使用 
 
 Codex App Server 把会话恢复、启动新一轮、取消及工具审批拆成独立操作，运行进度由事件驱动；取消 ACK 和最终结束事件也分开。本项目采用同样的职责分离，用 Waku 原生命令映射这些行为。[Codex App Server 官方文档](https://learn.chatgpt.com/docs/app-server)
 
-Claude Code Remote Control 让执行进程留在原机器上，手机接入该会话；网络连接可以恢复，执行环境不随手机迁移。本项目同样让服务端执行，手机进入后台仅停止订阅，回到前台重新核对历史及补齐事件。[Claude Code Remote Control 官方文档](https://code.claude.com/docs/en/remote-control)
+Claude Code Remote Control 让执行进程留在原机器上，手机接入该会话，网络连接可以恢复，执行环境不随手机迁移。本项目同样让服务端执行，手机进入后台后按同步任务和当前朗读状态决定是否保留订阅，回到前台重新核对历史及补齐事件。[Claude Code Remote Control 官方文档](https://code.claude.com/docs/en/remote-control)
 
 Claude Agent SDK 的 session ID 用于恢复持久对话；对话恢复与文件系统检查点属于不同机制。本项目明确区分服务端会话 ID、runtime ID、事件 epoch、用户命令 ID，避免把重新建连接误当成新任务或恢复执行。[Claude Agent SDK 会话文档](https://code.claude.com/docs/en/agent-sdk/sessions)
 
@@ -60,15 +60,23 @@ flowchart LR
 
 ## 前后台连接与通知
 
-连接条件由界面可见性、60 秒空闲宽限期和前台服务持有状态共同决定。只在最终“需要连接”值变化时替换连接任务；界面进入后台但服务仍运行时，不会取消旧 socket。恢复前台使用有期限的只读请求检查连接，不自动重复提交任务。
+`BackgroundConnectionPolicy` 在界面可见时保持连接。进入后台后，若未暂停后台接收，60 秒空闲宽限期、同步前台服务或当前朗读仍需后续正文，任意一项成立即可保留连接。只在最终“需要连接”值变化时替换连接任务。恢复前台使用有期限的只读请求检查连接，不自动重复提交任务。
 
 提交消息前先记录传输计数，并在 Activity 仍可见时申请前台服务；原有服务端任务在前台同步后也可启动保护。任务、待处理交互或未确认操作尚存在时继续接收；任务结束后释放服务。通知的“暂停后台接收”和系统超时只释放订阅，不发送 cancel/stop 任务命令。服务采用 START_NOT_STICKY，不在进程重启或开机时重放用户命令。
 
-前台服务类型为 dataSync，用于同步服务器会话和执行进度，并声明相应权限和常驻通知。Android 15 及以上的后台时限通过 onTimeout 及时停止服务处理。通知权限被拒绝不阻止前台聊天，用户可在设置中开启通知；通知正文只含任务状态，不包含对话、参数、输出或凭据。
+会话同步前台服务类型为 `dataSync`，用于同步服务器会话和执行进度，并声明相应权限和常驻通知。Android 15 及以上的后台时限通过 onTimeout 及时停止服务处理。通知权限被拒绝不阻止前台聊天，用户可在设置中开启通知。通知正文只含任务状态，不包含对话、参数、输出或凭据。
 
 任务结束／待处理通知仅由当前连接收到的新事件触发，历史回放不重复通知。没有引入 FCM 或厂商推送，因此进程完全终止时不承诺通知送达；重连仍使用原有历史与事件恢复协议。
 
 Android 契约参考：[服务类型](https://developer.android.com/develop/background-work/services/fgs/service-types)、[后台启动限制](https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start)、[服务运行时限](https://developer.android.com/develop/background-work/services/fgs/timeout)、[通知权限](https://developer.android.com/develop/ui/compose/notifications/notification-permission)。
+
+## 语音输入与朗读（2.8.0）
+
+两条链路均使用手机本地配置，不新增 Waku RPC。语音识别和合成的服务凭据由 Android Keystore 保护。客户端仅在用户发送草稿后，按原有聊天流程把确认过的消息提交给 DeerFlow。
+
+- `VoiceInputManager` 在前台管理录音生命周期。`AudioRecord` 采集 16 kHz 单声道 PCM，`AsrClient` 通过独立的 WSS 连接发送给百炼。Message 和 Realtime 分别处理增量预览及最终文本。自定义整理服务需要单独的密钥。录音结束后先核对草稿和选区，冲突或只有部分结果时由用户确认。
+- `TtsPlaybackController` 在进程内交接播放请求。`TtsPlaybackService` 使用独立的 `mediaPlayback` 前台服务和 `MediaSession`，由前台操作或前台已开始的自动朗读触发。切换应用和界面重建不会重启播放。通知和系统媒体元数据只显示状态与进度，正文和密钥不进入启动 Intent。
+- 手动朗读已完成的消息只需要本地正文和合成服务。自动朗读由 `TtsStreamTracker` 跟踪同一会话、同一轮次的助手正文，允许跨过工具调用。等待后文期间才为朗读保留 Waku 连接。轮次结束、需要交互、暂停后台接收或等待超时后，释放这项连接需求，已入队的音频仍可播完。停止播放不会取消服务器任务。
 
 ## Full Access 的服务端确认
 

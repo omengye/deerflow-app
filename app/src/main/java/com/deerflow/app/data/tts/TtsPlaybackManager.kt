@@ -9,16 +9,14 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import androidx.core.content.ContextCompat
+import com.deerflow.app.data.NetworkStatus
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -26,18 +24,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
-enum class TtsPhase {
-    IDLE,
-    LOADING,
-    PLAYING,
-    PAUSED,
-    ERROR,
-}
+enum class TtsPhase { IDLE, LOADING, PLAYING, PAUSED, ERROR }
 
 data class TtsPlaybackState(
     val phase: TtsPhase = TtsPhase.IDLE,
@@ -50,642 +43,281 @@ data class TtsPlaybackState(
     val errorMessage: String? = null,
     val provider: TtsProvider? = null,
 ) {
-    val isActive: Boolean get() = phase != TtsPhase.IDLE
+    val isActive get() = phase != TtsPhase.IDLE
+    val waitingForText get() = isFollowingStream && phase == TtsPhase.LOADING && currentSentenceIndex == totalQueuedSentences
 }
 
 /**
- * Foreground TTS coordinator backed by [TtsClient] and native Android [MediaPlayer].
- * Pre-synthesizes at most 1-2 sentences ahead (serial concurrency = 1) and pre-prepares
- * the next [MediaPlayer] while the current sentence plays to minimize gaps without
- * relying on OEM `setNextMediaPlayer` quirks.
+ * One owner on the main looper. MediaPlayer.prepareAsync and TtsClient do the expensive work
+ * off the main thread. The service owns chat playback, the settings page owns its short preview.
  */
 class TtsPlaybackManager(
     context: Context,
     private val scope: CoroutineScope,
     private val client: TtsClient,
+    private val network: StateFlow<NetworkStatus>? = null,
 ) {
-    private val appContext = context.applicationContext
-    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-
+    private val app = context.applicationContext
+    private val audioManager = app.getSystemService(AudioManager::class.java)
     private val mutableState = MutableStateFlow(TtsPlaybackState())
-    val state: StateFlow<TtsPlaybackState> = mutableState.asStateFlow()
-
-    private val sessionCounter = AtomicLong(0L)
-    private val playerLock = Any()
-    private var activeJob: Job? = null
-    private var activeSessionId: Long = 0L
+    val state = mutableState.asStateFlow()
+    private var job: Job? = null
+    private var input: Channel<TtsSegment>? = null
+    private val players = mutableSetOf<MediaPlayer>()
     private var activePlayer: MediaPlayer? = null
-    private var preloadedPlayer: MediaPlayer? = null
-    private val pausedFlow = MutableStateFlow(false)
-
-    private var activeThreadId: String? = null
-    private var activeBlockKey: String? = null
-    private var activeFollowingStream: Boolean = false
-    private var activeChunker: IncrementalTtsChunker? = null
-    private var activeTextChannel: Channel<String>? = null
-    private var queuedSentenceCount: Int = 0
-
-    private val noisyReceiverRegistered = AtomicBoolean(false)
-    private var activeFocusRequest: AudioFocusRequest? = null
-
-    private val speechAttributes: AudioAttributes = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+    private val paused = MutableStateFlow(false)
+    private var noisyRegistered = false
+    private var focus: AudioFocusRequest? = null
+    private var resumeOnGain = false
+    private val speech = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                pause()
-            }
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) pause()
         }
     }
 
-    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> pause()
-        }
-    }
-
-    private data class PreparedSentence(
-        val index: Int,
-        val text: String,
-        val file: File,
-    )
-
-    fun readBlock(
-        threadId: String,
-        blockKey: String,
-        markdown: String,
-        isStreaming: Boolean,
+    internal fun start(
+        initial: TtsPlaybackState,
         settings: TtsSettings,
-        isAuto: Boolean = false,
+        segments: List<TtsSegment>,
+        following: Boolean,
+        preview: Boolean = false,
     ) {
-        val normalized = settings.normalized()
-        if (normalized.connectionValidationError != null) {
-            if (!isAuto) {
-                stop()
-                mutableState.value = TtsPlaybackState(
-                    phase = TtsPhase.ERROR,
-                    threadId = threadId,
-                    blockKey = blockKey,
-                    errorMessage = normalized.connectionValidationError,
-                    provider = normalized.provider,
-                )
+        stop()
+        val channel = Channel<TtsSegment>(Channel.UNLIMITED)
+        input = channel
+        mutableState.value = initial
+        enqueue(segments, following)
+        val pipeline = scope.launch(start = CoroutineStart.LAZY) {
+            var failure: String? = null
+            try {
+                ContextCompat.registerReceiver(app, noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                    ContextCompat.RECEIVER_NOT_EXPORTED)
+                noisyRegistered = true
+                playQueue(channel, settings, preview)
+                if (state.value.currentSentenceIndex == 0) failure = "当前回复没有可朗读的正文内容"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failure = (e as? TtsException)?.message ?: "语音朗读失败"
+            } finally {
+                if (input === channel) {
+                    releaseResources()
+                    mutableState.value = if (failure == null) TtsPlaybackState()
+                        else initial.copy(phase = TtsPhase.ERROR, errorMessage = failure, isFollowingStream = false)
+                }
             }
-            return
         }
-
-        stopInternal(resetToIdle = false)
-
-        val sessionId = sessionCounter.incrementAndGet()
-        val chunker = IncrementalTtsChunker()
-        val textChannel = Channel<String>(Channel.UNLIMITED)
-
-        val initialSegments = chunker.append(markdown).toMutableList()
-        if (!isStreaming) {
-            initialSegments += chunker.finish()
-        }
-
-        if (!isStreaming && initialSegments.isEmpty()) {
-            if (isAuto) {
-                mutableState.value = TtsPlaybackState()
-            } else {
-                mutableState.value = TtsPlaybackState(
-                    phase = TtsPhase.ERROR,
-                    threadId = threadId,
-                    blockKey = blockKey,
-                    errorMessage = "当前回复没有可朗读的正文内容",
-                    provider = normalized.provider,
-                )
-            }
-            return
-        }
-
-        initialSegments.forEach { textChannel.trySend(it) }
-        if (!isStreaming) {
-            textChannel.close()
-        }
-
-        synchronized(playerLock) {
-            activeSessionId = sessionId
-            activeThreadId = threadId
-            activeBlockKey = blockKey
-            activeFollowingStream = isStreaming
-            activeChunker = chunker
-            activeTextChannel = textChannel
-            queuedSentenceCount = initialSegments.size
-            pausedFlow.value = false
-        }
-
-        mutableState.value = TtsPlaybackState(
-            phase = TtsPhase.LOADING,
-            threadId = threadId,
-            blockKey = blockKey,
-            currentSentenceIndex = 0,
-            totalQueuedSentences = initialSegments.size,
-            currentSnippet = initialSegments.firstOrNull().orEmpty(),
-            isFollowingStream = isStreaming,
-            provider = normalized.provider,
-        )
-
-        launchPlaybackPipeline(
-            sessionId = sessionId,
-            threadId = threadId,
-            blockKey = blockKey,
-            settings = normalized,
-            textChannel = textChannel,
-            useCache = true,
-        )
+        job = pipeline
+        pipeline.start()
     }
 
-    fun onBlockUpdated(
-        threadId: String,
-        blockKey: String,
-        markdown: String,
-        isStreaming: Boolean,
-    ) {
-        val (sessionId, totalAfter) = synchronized(playerLock) {
-            if (activeThreadId != threadId || activeBlockKey != blockKey || !activeFollowingStream) {
-                return
-            }
-            val currentChunker = activeChunker ?: return
-            val channel = activeTextChannel ?: return
-            val emitted = currentChunker.append(markdown).toMutableList()
-            if (!isStreaming) {
-                emitted += currentChunker.finish(markdown)
-                activeFollowingStream = false
-            }
-            emitted.forEach { channel.trySend(it) }
-            if (!isStreaming) {
-                channel.close()
-            }
-            queuedSentenceCount += emitted.size
-            activeSessionId to queuedSentenceCount
-        }
-
-        if (mutableState.value.phase != TtsPhase.IDLE && activeSessionId == sessionId) {
-            mutableState.value = mutableState.value.copy(
-                totalQueuedSentences = totalAfter,
-                isFollowingStream = isStreaming,
-            )
-        }
+    internal fun enqueue(segments: List<TtsSegment>, following: Boolean) {
+        val channel = input ?: return
+        mutableState.update { it.copy(
+            totalQueuedSentences = it.totalQueuedSentences + segments.size,
+            isFollowingStream = following,
+        ) }
+        segments.forEach { channel.trySend(it) }
+        if (!following) channel.close()
     }
 
     suspend fun playTestSample(settings: TtsSettings): Result<Unit> {
         val normalized = settings.normalized()
-        normalized.connectionValidationError?.let {
-            return Result.failure(TtsException(it))
-        }
-
-        stopInternal(resetToIdle = false)
-        val sessionId = sessionCounter.incrementAndGet()
-        val textChannel = Channel<String>(Channel.UNLIMITED)
-        val sampleText = "你好，语音朗读配置正常。"
-        textChannel.trySend(sampleText)
-        textChannel.close()
-
-        synchronized(playerLock) {
-            activeSessionId = sessionId
-            activeThreadId = TEST_THREAD_ID
-            activeBlockKey = TEST_BLOCK_KEY
-            activeFollowingStream = false
-            activeChunker = null
-            activeTextChannel = textChannel
-            queuedSentenceCount = 1
-            pausedFlow.value = false
-        }
-
-        mutableState.value = TtsPlaybackState(
-            phase = TtsPhase.LOADING,
-            threadId = TEST_THREAD_ID,
-            blockKey = TEST_BLOCK_KEY,
-            totalQueuedSentences = 1,
-            currentSnippet = sampleText,
-            provider = normalized.provider,
-        )
-
-        val completion = CompletableDeferred<Result<Unit>>()
-        launchPlaybackPipeline(
-            sessionId = sessionId,
-            threadId = TEST_THREAD_ID,
-            blockKey = TEST_BLOCK_KEY,
-            settings = normalized,
-            textChannel = textChannel,
-            useCache = false,
-            onFinished = { result -> completion.complete(result) },
-        )
-        return try {
-            completion.await()
+        normalized.connectionValidationError?.let { return Result.failure(TtsException(it)) }
+        val sample = TtsSegment("preview", "你好，语音朗读配置正常。")
+        start(TtsPlaybackState(phase = TtsPhase.LOADING), normalized, listOf(sample), following = false, preview = true)
+        val preview = job
+        try {
+            preview?.join()
         } catch (cancelled: CancellationException) {
-            if (activeSessionId == sessionId) stop()
+            if (job === preview) stop()
             throw cancelled
+        }
+        val error = state.value.errorMessage
+        return if (error == null) Result.success(Unit) else Result.failure(TtsException(error))
+    }
+
+    private class Prepared(val segment: TtsSegment, val index: Int, val player: MediaPlayer)
+
+    private suspend fun playQueue(
+        text: Channel<TtsSegment>,
+        settings: TtsSettings,
+        preview: Boolean,
+    ) = coroutineScope {
+        // At most two requests in flight. One preloaded player, one buffered file and one producer.
+        val permits = Semaphore(2)
+        val files = Channel<Deferred<Result<Pair<TtsSegment, File>>>>(1)
+        launch {
+            for (segment in text) {
+                paused.first { !it }
+                val pending = async {
+                    permits.withPermit {
+                        paused.first { !it }
+                        runCatching {
+                            val file = if (preview || network == null) {
+                                client.synthesizeToFile(settings, segment.text, useCache = !preview)
+                            } else synthesizeWithRecovery(network) {
+                                client.synthesizeToFile(settings, segment.text)
+                            }
+                            segment to file
+                        }
+                    }
+                }
+                files.send(pending)
+            }
+            files.close()
+        }
+
+        suspend fun prepare(index: Int): Prepared? {
+            val next = files.receiveCatching().getOrNull() ?: return null
+            val (segment, file) = next.await().getOrThrow()
+            val player = MediaPlayer()
+            players.add(player)
+            val ready = CompletableDeferred<Unit>()
+            player.setAudioAttributes(speech)
+            player.setOnPreparedListener { ready.complete(Unit) }
+            player.setOnErrorListener { _, _, _ ->
+                ready.completeExceptionally(TtsException("无法解码音频文件"))
+                true
+            }
+            player.setDataSource(file.absolutePath)
+            player.prepareAsync()
+            withTimeoutOrNull(15_000L) { ready.await() } ?: throw TtsException("准备音频超时")
+            return Prepared(segment, index, player)
+        }
+
+        var next = prepare(1)
+        while (next != null) {
+            val sentence = next
+            val player = sentence.player
+            paused.first { !it }
+            requestFocus(preview)
+            val completed = CompletableDeferred<Unit>()
+            player.setOnCompletionListener { completed.complete(Unit) }
+            player.setOnErrorListener { _, _, _ ->
+                completed.completeExceptionally(TtsException("音频播放失败"))
+                true
+            }
+            activePlayer = player
+            player.start()
+            mutableState.update { it.copy(
+                phase = TtsPhase.PLAYING, blockKey = sentence.segment.blockKey,
+                currentSentenceIndex = sentence.index, currentSnippet = sentence.segment.text,
+            ) }
+            // Delay a synthesis/decode failure until the current sentence has actually ended.
+            val preload = async { runCatching { prepare(sentence.index + 1) } }
+            completed.await()
+            activePlayer = null
+            releasePlayer(player)
+            if (!preload.isCompleted && !paused.value) {
+                mutableState.update { it.copy(phase = TtsPhase.LOADING) }
+                if (state.value.waitingForText) abandonFocus()
+            }
+            next = preload.await().getOrThrow()
         }
     }
 
-    fun pause() {
-        val sessionId: Long
-        synchronized(playerLock) {
-            if (activeJob == null || pausedFlow.value) return
-            sessionId = activeSessionId
-            pausedFlow.value = true
-            runCatching {
-                if (activePlayer?.isPlaying == true) {
-                    activePlayer?.pause()
-                }
-            }
+    fun pause() = pause(transient = false)
+
+    private fun pause(transient: Boolean) {
+        if (job == null) return
+        if (!paused.value) {
+            resumeOnGain = transient
+            paused.value = true
+            runCatching { activePlayer?.pause() }
+            mutableState.update { it.copy(phase = TtsPhase.PAUSED) }
         }
-        val current = mutableState.value
-        if (activeSessionId == sessionId && current.phase == TtsPhase.PLAYING) {
-            mutableState.value = current.copy(phase = TtsPhase.PAUSED)
-        }
+        if (!transient) abandonFocus()
     }
 
     fun resume() {
-        val sessionId: Long
-        val hasPlayer: Boolean
-        synchronized(playerLock) {
-            if (activeJob == null || !pausedFlow.value) return
-            sessionId = activeSessionId
-            hasPlayer = activePlayer != null
-        }
-        if (!requestAudioFocus()) {
-            val current = mutableState.value
-            mutableState.value = current.copy(
-                phase = TtsPhase.ERROR,
-                errorMessage = "无法获取音频播放焦点",
-            )
-            return
-        }
-        synchronized(playerLock) {
-            if (activeSessionId != sessionId) return
-            pausedFlow.value = false
-            runCatching { activePlayer?.start() }
-        }
-        val current = mutableState.value
-        if (activeSessionId == sessionId && current.phase == TtsPhase.PAUSED) {
-            mutableState.value = current.copy(
-                phase = if (hasPlayer) TtsPhase.PLAYING else TtsPhase.LOADING,
-            )
+        if (job == null || !paused.value || resumeOnGain) return
+        resumeOnGain = false
+        val player = activePlayer
+        try {
+            if (player != null) {
+                requestFocus()
+                player.start()
+            }
+            mutableState.update { it.copy(phase = if (player == null) TtsPhase.LOADING else TtsPhase.PLAYING) }
+            paused.value = false
+        } catch (_: Exception) {
+            val error = state.value.copy(phase = TtsPhase.ERROR, errorMessage = "无法恢复音频播放", isFollowingStream = false)
+            stop()
+            mutableState.value = error
         }
     }
 
-    fun togglePauseResume() {
-        when (mutableState.value.phase) {
-            TtsPhase.PLAYING -> pause()
-            TtsPhase.PAUSED -> resume()
-            else -> Unit
+    private fun requestFocus(preview: Boolean = false) {
+        if (focus != null) return
+        lateinit var request: AudioFocusRequest
+        val gain = if (preview) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT else AudioManager.AUDIOFOCUS_GAIN
+        request = AudioFocusRequest.Builder(gain)
+            .setAudioAttributes(speech)
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener { change ->
+                if (focus === request) when (change) {
+                    AudioManager.AUDIOFOCUS_LOSS -> pause()
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> pause(transient = true)
+                    AudioManager.AUDIOFOCUS_GAIN -> if (resumeOnGain) {
+                        resumeOnGain = false
+                        resume()
+                    }
+                }
+            }.build()
+        if (audioManager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            throw TtsException("无法获取音频播放焦点")
         }
+        focus = request
+    }
+
+    private fun abandonFocus() {
+        resumeOnGain = false
+        val previous = focus ?: return
+        focus = null
+        audioManager.abandonAudioFocusRequest(previous)
+    }
+
+    private fun releasePlayer(player: MediaPlayer) {
+        if (!players.remove(player)) return
+        player.setOnCompletionListener(null)
+        player.setOnErrorListener(null)
+        player.setOnPreparedListener(null)
+        player.release()
+    }
+
+    private fun releaseResources() {
+        val channel = input
+        input = null
+        channel?.cancel()
+        job = null
+        activePlayer = null
+        players.toList().forEach(::releasePlayer)
+        paused.value = false
+        if (noisyRegistered) {
+            app.unregisterReceiver(noisyReceiver)
+            noisyRegistered = false
+        }
+        abandonFocus()
     }
 
     fun stop() {
-        stopInternal(resetToIdle = true)
+        val old = job
+        // Invalidate before cancelling. A late coroutine must never tear down a newer session.
+        releaseResources()
+        old?.cancel()
+        mutableState.value = TtsPlaybackState()
     }
 
-    fun release() {
-        stopInternal(resetToIdle = true)
-    }
-
-    private fun stopInternal(resetToIdle: Boolean) {
-        val jobToCancel: Job?
-        val channelToClose: Channel<String>?
-        val player1: MediaPlayer?
-        val player2: MediaPlayer?
-        synchronized(playerLock) {
-            sessionCounter.incrementAndGet()
-            activeSessionId = sessionCounter.get()
-            jobToCancel = activeJob
-            activeJob = null
-            channelToClose = activeTextChannel
-            activeTextChannel = null
-            activeChunker = null
-            activeThreadId = null
-            activeBlockKey = null
-            activeFollowingStream = false
-            queuedSentenceCount = 0
-            pausedFlow.value = false
-            player1 = activePlayer
-            activePlayer = null
-            player2 = preloadedPlayer
-            preloadedPlayer = null
-        }
-        channelToClose?.close()
-        jobToCancel?.cancel()
-        releasePlayerSafely(player1)
-        releasePlayerSafely(player2)
-        unregisterNoisyReceiver()
-        abandonAudioFocus()
-        if (resetToIdle) {
-            mutableState.value = TtsPlaybackState()
-        }
-    }
-
-    private fun launchPlaybackPipeline(
-        sessionId: Long,
-        threadId: String,
-        blockKey: String,
-        settings: TtsSettings,
-        textChannel: Channel<String>,
-        useCache: Boolean,
-        onFinished: ((Result<Unit>) -> Unit)? = null,
-    ) {
-        val preparedChannel = Channel<Deferred<Result<PreparedSentence>>>(capacity = PREFETCH_BUFFER_CAPACITY)
-        val job = scope.launch(Dispatchers.Main.immediate) {
-            var outcome: Result<Unit> = Result.success(Unit)
-            try {
-                coroutineScope {
-                    val synthesisSemaphore = Semaphore(MAX_SYNTHESIS_CONCURRENCY)
-                    val producer = launch(Dispatchers.IO) {
-                        var index = 0
-                        try {
-                            for (sentence in textChannel) {
-                                val sentenceIndex = ++index
-                                val deferred = this@coroutineScope.async(Dispatchers.IO) {
-                                    synthesisSemaphore.withPermit {
-                                        try {
-                                            val file = client.synthesizeToFile(settings, sentence, useCache = useCache)
-                                            Result.success(PreparedSentence(sentenceIndex, sentence, file))
-                                        } catch (cancelled: CancellationException) {
-                                            throw cancelled
-                                        } catch (error: Throwable) {
-                                            Result.failure(error)
-                                        }
-                                    }
-                                }
-                                preparedChannel.send(deferred)
-                            }
-                            preparedChannel.close()
-                        } catch (cancelled: CancellationException) {
-                            preparedChannel.close(cancelled)
-                            throw cancelled
-                        } catch (error: Throwable) {
-                            preparedChannel.close(error)
-                            throw error
-                        }
-                    }
-
-                    val consumer = launch(Dispatchers.Main.immediate) {
-                        playPreparedStream(
-                            sessionId = sessionId,
-                            preparedChannel = preparedChannel,
-                        )
-                    }
-
-                    producer.join()
-                    consumer.join()
-                }
-                if (activeSessionId == sessionId) {
-                    mutableState.value = TtsPlaybackState()
-                }
-            } catch (cancelled: CancellationException) {
-                outcome = Result.failure(cancelled)
-            } catch (error: Throwable) {
-                val message = error.message?.takeIf { it.isNotBlank() } ?: "语音朗读失败"
-                outcome = Result.failure(error)
-                if (activeSessionId == sessionId) {
-                    mutableState.value = TtsPlaybackState(
-                        phase = TtsPhase.ERROR,
-                        threadId = threadId,
-                        blockKey = blockKey,
-                        errorMessage = message,
-                        provider = settings.provider,
-                    )
-                }
-            } finally {
-                withContext(NonCancellable) {
-                    preparedChannel.close()
-                    textChannel.close()
-                    val p1: MediaPlayer?
-                    val p2: MediaPlayer?
-                    synchronized(playerLock) {
-                        if (activeSessionId == sessionId) {
-                            activeJob = null
-                            activeTextChannel = null
-                            activeChunker = null
-                            activeFollowingStream = false
-                            p1 = activePlayer
-                            activePlayer = null
-                            p2 = preloadedPlayer
-                            preloadedPlayer = null
-                        } else {
-                            p1 = null
-                            p2 = null
-                        }
-                    }
-                    releasePlayerSafely(p1)
-                    releasePlayerSafely(p2)
-                    if (activeSessionId == sessionId) {
-                        unregisterNoisyReceiver()
-                        abandonAudioFocus()
-                    }
-                    onFinished?.invoke(outcome)
-                }
-            }
-        }
-        synchronized(playerLock) {
-            if (activeSessionId == sessionId) {
-                activeJob = job
-            } else {
-                job.cancel()
-            }
-        }
-    }
-
-    private suspend fun playPreparedStream(
-        sessionId: Long,
-        preparedChannel: Channel<Deferred<Result<PreparedSentence>>>,
-    ) = coroutineScope {
-        val firstResult = preparedChannel.receiveCatching()
-        if (firstResult.isClosed) {
-            firstResult.exceptionOrNull()?.let { throw it }
-            return@coroutineScope
-        }
-
-        var currentSentence: PreparedSentence? = firstResult.getOrNull()?.await()?.getOrThrow()
-        var currentPreparedPlayer: MediaPlayer? = null
-
-        registerNoisyReceiver()
-
-        while (currentSentence != null && activeSessionId == sessionId) {
-            val sentence = currentSentence
-            pausedFlow.first { !it }
-            if (activeSessionId != sessionId) break
-
-            if (!requestAudioFocus()) {
-                throw TtsException("无法获取音频播放焦点")
-            }
-
-            val player = currentPreparedPlayer ?: prepareMediaPlayer(sentence.file)
-            currentPreparedPlayer = null
-
-            val completed = CompletableDeferred<Unit>()
-            player.setOnCompletionListener { completed.complete(Unit) }
-            player.setOnErrorListener { _, what, extra ->
-                completed.completeExceptionally(TtsException("音频播放失败（$what/$extra）"))
-                true
-            }
-
-            var shouldPauseImmediately = false
-            synchronized(playerLock) {
-                if (activeSessionId != sessionId) {
-                    releasePlayerSafely(player)
-                    return@coroutineScope
-                }
-                activePlayer = player
-                if (pausedFlow.value) {
-                    shouldPauseImmediately = true
-                } else {
-                    player.start()
-                }
-            }
-
-            val total = synchronized(playerLock) { queuedSentenceCount.coerceAtLeast(sentence.index) }
-            mutableState.value = mutableState.value.copy(
-                phase = if (shouldPauseImmediately) TtsPhase.PAUSED else TtsPhase.PLAYING,
-                currentSentenceIndex = sentence.index,
-                totalQueuedSentences = total,
-                currentSnippet = sentence.text,
-                isFollowingStream = synchronized(playerLock) { activeFollowingStream },
-            )
-
-            // Fetch, await synthesis, and pre-prepare the next sentence while current sentence is playing.
-            val nextPreloadJob = async(Dispatchers.IO) {
-                runCatching {
-                    val nextResult = preparedChannel.receiveCatching()
-                    if (nextResult.isClosed) {
-                        nextResult.exceptionOrNull()?.let { throw it }
-                        return@runCatching null
-                    }
-                    val nextDeferred = nextResult.getOrThrow()
-                    val nextSentence = nextDeferred.await().getOrThrow()
-                    val nextPlayer = prepareMediaPlayer(nextSentence.file)
-                    synchronized(playerLock) {
-                        if (activeSessionId == sessionId) {
-                            preloadedPlayer = nextPlayer
-                        } else {
-                            releasePlayerSafely(nextPlayer)
-                        }
-                    }
-                    nextSentence to nextPlayer
-                }
-            }
-
-            try {
-                completed.await()
-            } finally {
-                synchronized(playerLock) {
-                    if (activePlayer === player) {
-                        activePlayer = null
-                    }
-                }
-                releasePlayerSafely(player)
-            }
-
-            if (activeSessionId != sessionId) {
-                nextPreloadJob.cancel()
-                break
-            }
-
-            if (!nextPreloadJob.isCompleted) {
-                mutableState.value = mutableState.value.copy(
-                    phase = TtsPhase.LOADING,
-                    isFollowingStream = synchronized(playerLock) { activeFollowingStream },
-                )
-            }
-
-            val nextOutcome = nextPreloadJob.await()
-            val nextPair = nextOutcome.getOrElse { error ->
-                if (error is CancellationException) throw error
-                throw error
-            }
-            if (nextPair != null) {
-                currentSentence = nextPair.first
-                currentPreparedPlayer = nextPair.second
-                synchronized(playerLock) {
-                    if (preloadedPlayer === currentPreparedPlayer) {
-                        preloadedPlayer = null
-                    }
-                }
-            } else {
-                currentSentence = null
-                currentPreparedPlayer = null
-            }
-        }
-    }
-
-    private suspend fun prepareMediaPlayer(file: File): MediaPlayer = withContext(Dispatchers.IO) {
-        val player = MediaPlayer()
-        try {
-            player.setAudioAttributes(speechAttributes)
-            player.setDataSource(file.absolutePath)
-            player.prepare()
-            player
-        } catch (error: Throwable) {
-            releasePlayerSafely(player)
-            throw TtsException("无法解码音频文件", error)
-        }
-    }
-
-    private fun releasePlayerSafely(player: MediaPlayer?) {
-        if (player == null) return
-        runCatching {
-            if (player.isPlaying) {
-                player.stop()
-            }
-        }
-        runCatching { player.reset() }
-        runCatching { player.release() }
-    }
-
-    private fun requestAudioFocus(): Boolean {
-        val existing = activeFocusRequest
-        if (existing != null) return true
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(speechAttributes)
-            .setOnAudioFocusChangeListener(audioFocusListener)
-            .build()
-        val granted = audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        if (granted) {
-            activeFocusRequest = request
-        }
-        return granted
-    }
-
-    private fun abandonAudioFocus() {
-        val request = activeFocusRequest ?: return
-        activeFocusRequest = null
-        runCatching { audioManager.abandonAudioFocusRequest(request) }
-    }
-
-    private fun registerNoisyReceiver() {
-        if (noisyReceiverRegistered.compareAndSet(false, true)) {
-            runCatching {
-                ContextCompat.registerReceiver(
-                    appContext,
-                    noisyReceiver,
-                    IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
-                    ContextCompat.RECEIVER_NOT_EXPORTED,
-                )
-            }.onFailure {
-                noisyReceiverRegistered.set(false)
-            }
-        }
-    }
-
-    private fun unregisterNoisyReceiver() {
-        if (noisyReceiverRegistered.compareAndSet(true, false)) {
-            runCatching { appContext.unregisterReceiver(noisyReceiver) }
-        }
-    }
+    fun release() = stop()
 
     companion object {
-        private const val PREFETCH_BUFFER_CAPACITY = 2
-        private const val MAX_SYNTHESIS_CONCURRENCY = 2
-        private const val TEST_THREAD_ID = "__tts_test__"
-        private const val TEST_BLOCK_KEY = "__tts_test_sample__"
-
         fun defaultCacheDir(context: Context): File = File(context.cacheDir, "tts")
     }
 }

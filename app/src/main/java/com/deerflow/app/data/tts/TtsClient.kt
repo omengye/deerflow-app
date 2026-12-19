@@ -28,6 +28,7 @@ class TtsException(
     message: String,
     cause: Throwable? = null,
     internal val isRateLimited: Boolean = false,
+    internal val isNetworkFailure: Boolean = false,
 ) : Exception(message, cause)
 
 @Serializable
@@ -120,7 +121,7 @@ class TtsClient(
             override fun onFailure(call: Call, e: IOException) {
                 if (!continuation.isActive) return
                 val message = if (call.isCanceled()) "语音合成已取消" else "语音服务连接失败：${e.message ?: "网络异常"}"
-                continuation.resumeWithException(TtsException(message, e))
+                continuation.resumeWithException(TtsException(message, e, isNetworkFailure = !call.isCanceled() && e !is javax.net.ssl.SSLException))
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -138,7 +139,7 @@ class TtsClient(
                     } catch (error: TtsException) {
                         continuation.resumeWithException(error)
                     } catch (error: IOException) {
-                        continuation.resumeWithException(TtsException("读取语音服务响应失败", error))
+                        continuation.resumeWithException(TtsException("读取语音服务响应失败", error, isNetworkFailure = true))
                     }
                 }
             }

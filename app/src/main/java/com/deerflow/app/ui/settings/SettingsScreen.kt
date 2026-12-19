@@ -31,6 +31,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.CloudUpload
@@ -87,6 +88,7 @@ fun SettingsScreen(
     onOpenMemory: () -> Unit = {},
     onOpenOss: () -> Unit = {},
     onOpenTts: () -> Unit = {},
+    onOpenAsr: () -> Unit = {},
     vm: SettingsViewModel = viewModel(),
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -280,12 +282,20 @@ fun SettingsScreen(
                     enabled = enabled,
                     onClick = onOpenTts,
                 )
+                HorizontalDivider(color = scheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                SettingsNavRow(
+                    icon = Icons.Outlined.Mic,
+                    title = "语音输入（ASR）",
+                    subtitle = state.asrSummary,
+                    enabled = enabled,
+                    onClick = onOpenAsr,
+                )
             }
 
             // Section 2.5: Backup & Restore
             SettingsGroupCard(title = "备份与还原") {
                 Text(
-                    text = "导出或还原全部设置（服务器连接、OSS 存储、语音朗读、后台同步及各会话自动朗读状态）。导出可选口令加密，不包含聊天记录与临时缓存。",
+                    text = "可备份服务器连接、OSS 存储、语音朗读、后台同步及各会话自动朗读状态。导出可选口令加密，不包含语音输入设置、聊天记录与临时缓存。",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                 )
@@ -675,7 +685,7 @@ private fun ScheduleNotificationSettings(checked: Boolean, enabled: Boolean, onT
 }
 
 @Composable
-private fun SettingsGroupCard(
+internal fun SettingsGroupCard(
     title: String,
     contentPadding: Boolean = true,
     content: @Composable () -> Unit,

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -70,6 +71,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoCamera
@@ -117,6 +119,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -146,6 +149,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -155,10 +160,12 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.deerflow.app.R
 import com.deerflow.app.data.PendingAttachment
+import com.deerflow.app.data.asr.VoiceInputState
 import com.deerflow.app.data.drafts.ComposerDraft
 import com.deerflow.app.data.proposal.SkillProposal
 import com.deerflow.app.data.proposal.isActive
@@ -191,6 +198,7 @@ fun ChatScreen(
     onOpenSchedules: () -> Unit,
     onOpenMemory: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenAsr: () -> Unit,
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val threads by vm.threads.collectAsStateWithLifecycle()
@@ -244,8 +252,13 @@ fun ChatScreen(
         if (drawerState.isOpen) drawerState.close()
     }
     LaunchedEffect(drawerState.isOpen) {
-        if (drawerState.isOpen) dismissInputFocus()
+        if (drawerState.isOpen) {
+            dismissInputFocus()
+            vm.interruptVoice()
+        }
     }
+    LifecycleResumeEffect(draftKey) { onPauseOrDispose { vm.interruptVoice() } }
+    DisposableEffect(draftKey) { onDispose { vm.leaveComposer(draftKey) } }
     DisposableEffect(proposalLifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) dismissInputFocus()
@@ -850,11 +863,16 @@ fun ChatScreen(
                         TtsPlaybackBar(
                             playback = ttsPlayback,
                             onTogglePauseResume = vm::togglePauseResumeTts,
-                            onStop = { vm.stopTts(dismissCurrentBlock = true) },
+                            onStop = vm::stopTts,
                         )
                     }
 
                     InputBar(
+                        vm = vm,
+                        draftKey = draftKey,
+                        cursor = composer.dictationCursor?.takeIf { it.key == draftKey },
+                        onOpenAsr = onOpenAsr,
+                        voiceAllowed = draftReady && draftError == null && draftKey !in composer.submitting,
                         running = state.running,
                         awaitingInterrupt = false,
                         canSend = canSend && draftReady && unavailableAttachments.isEmpty() && draftError == null &&
@@ -1187,7 +1205,7 @@ private fun Transcript(
     imageReloadKey: Any?,
     ttsEnabled: Boolean,
     ttsPlayback: TtsPlaybackState,
-    onToggleReadAloud: (String, String, Boolean) -> Unit,
+    onToggleReadAloud: (String, Boolean) -> Unit,
     proposals: List<SkillProposal>,
     onViewProposal: (String) -> Unit,
     onOpenSettings: () -> Unit,
@@ -1417,7 +1435,7 @@ private fun Transcript(
                             ttsEnabled = ttsEnabled,
                             ttsState = blockTtsState,
                             onToggleReadAloud = {
-                                onToggleReadAloud(item.block.key, item.block.content, isStreaming)
+                                onToggleReadAloud(item.block.key, isStreaming)
                             },
                             resolveMessageFile = resolveMessageFile,
                             resolveGeneratedImage = { reference -> resolveGeneratedImage(reference, item.block.messageId) },
@@ -1500,7 +1518,7 @@ private fun TtsPlaybackBar(
     val scheme = MaterialTheme.colorScheme
     val isError = playback.phase == TtsPhase.ERROR
     val title = when (playback.phase) {
-        TtsPhase.LOADING -> "正在合成语音…"
+        TtsPhase.LOADING -> if (playback.waitingForText) "等待后续回复…" else "正在合成语音…"
         TtsPhase.PLAYING -> if (playback.currentSentenceIndex > 0) {
             "正在朗读 · 第 ${playback.currentSentenceIndex} 句"
         } else {
@@ -1573,14 +1591,14 @@ private fun TtsPlaybackBar(
                 }
             }
 
-            if (playback.phase == TtsPhase.PLAYING || playback.phase == TtsPhase.PAUSED) {
+            if (!isError) {
                 IconButton(
                     onClick = onTogglePauseResume,
                     modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
-                        imageVector = if (playback.phase == TtsPhase.PLAYING) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (playback.phase == TtsPhase.PLAYING) "暂停朗读" else "继续朗读",
+                        imageVector = if (playback.phase == TtsPhase.PAUSED) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = if (playback.phase == TtsPhase.PAUSED) "继续朗读" else "暂停朗读",
                         tint = scheme.onSurface,
                         modifier = Modifier.size(18.dp),
                     )
@@ -1603,6 +1621,11 @@ private fun TtsPlaybackBar(
 
 @Composable
 private fun InputBar(
+    vm: ChatViewModel,
+    draftKey: String,
+    cursor: DictationCursor?,
+    onOpenAsr: () -> Unit,
+    voiceAllowed: Boolean,
     running: Boolean,
     awaitingInterrupt: Boolean,
     canSend: Boolean,
@@ -1623,11 +1646,34 @@ private fun InputBar(
     val scheme = MaterialTheme.colorScheme
     val canAttach = editable && !running && !awaitingInterrupt
     var isFocused by remember { mutableStateOf(false) }
+    val asr by vm.asrSettings.collectAsStateWithLifecycle()
+    // Always observe the flow, including when there is no session for this draft yet.
+    val session = vm.voiceState.collectAsStateWithLifecycle().value
+    val voice = if (vm.ownsVoice(draftKey)) session else VoiceInputState()
+    var editor by remember(draftKey) { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
+    var handled by remember(draftKey) { mutableStateOf(cursor?.revision) }
+    val pendingCursor = cursor?.takeIf { it.revision != handled }
+    val value = when {
+        pendingCursor != null -> TextFieldValue(text, TextRange(pendingCursor.position.coerceIn(0, text.length)))
+        editor.text != text -> TextFieldValue(text, TextRange(text.length))
+        else -> editor
+    }
+    SideEffect {
+        if (editor != value) editor = value
+        handled = cursor?.revision
+    }
+    val startRecording = microphoneAction(draftKey) {
+        if (voiceAllowed) {
+            vm.startVoice(draftKey, value.selection.start, value.selection.end)
+            onRejectUnrequestedFocus()
+        }
+    }
+    BackHandler(enabled = voice.active) { vm.cancelVoice() }
 
     fun send() {
         val t = text.trim()
         val hasPayload = if (awaitingInterrupt) t.isNotEmpty() else t.isNotEmpty() || attachments.isNotEmpty()
-        if (hasPayload && canSend && !running) {
+        if (hasPayload && canSend && !running && !voice.active) {
             onSubmit(t, if (awaitingInterrupt) emptyList() else attachments)
         }
     }
@@ -1649,6 +1695,13 @@ private fun InputBar(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            voice.result?.let { result ->
+                VoiceReviewBar(
+                    result = result,
+                    onUse = { raw -> vm.useVoiceResult(draftKey, value.selection.start, value.selection.end, raw) },
+                    onDismiss = vm::cancelVoice,
+                )
+            }
             if (attachments.isNotEmpty() && !awaitingInterrupt) {
                 AttachmentRow(
                     attachments = attachments,
@@ -1688,8 +1741,11 @@ private fun InputBar(
                     )
                 }
                 BasicTextField(
-                    value = text,
-                    onValueChange = onTextChanged,
+                    value = value,
+                    onValueChange = { next ->
+                        editor = next
+                        if (next.text != text) onTextChanged(next.text)
+                    },
                     enabled = editable,
                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface),
                     cursorBrush = SolidColor(scheme.primary),
@@ -1714,12 +1770,16 @@ private fun InputBar(
                 )
             }
 
-            Row(
+            if (voice.active) {
+                VoiceRecordingBar(voice, vm::finishVoice, vm::cancelVoice, vm::interruptVoice)
+                if (running) StopGeneratingButton(onClick = onCancel, modifier = Modifier.align(Alignment.End))
+            } else Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(
+                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1739,6 +1799,15 @@ private fun InputBar(
                     }
                 }
 
+                if (!awaitingInterrupt) {
+                    IconButton(
+                        onClick = if (asr.isReady) startRecording else onOpenAsr,
+                        enabled = !asr.isReady || voiceAllowed,
+                    ) {
+                        Icon(Icons.Outlined.Mic, if (asr.isReady) "开始语音输入" else "设置语音输入",
+                            tint = if (asr.isReady && voiceAllowed) scheme.primary else scheme.onSurfaceVariant)
+                    }
+                }
                 if (running) {
                     StopGeneratingButton(onClick = onCancel)
                 } else {

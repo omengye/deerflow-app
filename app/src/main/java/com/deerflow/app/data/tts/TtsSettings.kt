@@ -34,6 +34,7 @@ data class TtsSettings(
     val model: String = provider.defaultModel,
     val referenceId: String = provider.defaultVoiceId,
     private val savedProfiles: Map<TtsProvider, TtsProviderProfile> = emptyMap(),
+    val backgroundPlayback: Boolean = true,
 ) {
     private val activeProfile get() = TtsProviderProfile(endpoint, apiKey, model, referenceId)
 
@@ -55,7 +56,7 @@ data class TtsSettings(
 
     /** Include inactive profiles in exports even if the current provider is unconfigured. */
     val hasSavedConfiguration: Boolean
-        get() = enabled || provider != TtsProvider.FISH_AUDIO ||
+        get() = enabled || !backgroundPlayback || provider != TtsProvider.FISH_AUDIO ||
             savedProfiles.isNotEmpty() || activeProfile != provider.defaultProfile()
 
     fun normalized(): TtsSettings = copy(

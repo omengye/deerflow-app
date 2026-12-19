@@ -27,6 +27,8 @@ data class DisplayBlock(
     /** 1-based user turn to which this block belongs. */
     val turnIndex: Int? = null,
     val attachments: List<MessageFile> = emptyList(),
+    val turnId: String? = null,
+    val streaming: Boolean? = null,
 )
 
 /** Name/arguments/result of a tool call, kept structured for rendering. */
@@ -82,6 +84,8 @@ data class ConversationState(
     val reasonCounter: Int = 0,
     val toolCounter: Int = 0,
     val systemCounter: Int = 0,
+    val activeTurnId: String? = null,
+    val waitingForInput: Boolean = false,
 ) {
     val messageCount: Int get() = history.size
     val awaitingInterrupt: Boolean get() = interrupts.isNotEmpty()

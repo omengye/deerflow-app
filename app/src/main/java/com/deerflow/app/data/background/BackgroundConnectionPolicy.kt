@@ -15,8 +15,9 @@ data class BackgroundConnectionState(
     val graceActive: Boolean = false,
     val pauseReason: String? = null,
     val pausedByUser: Boolean = false,
+    val followingSpeech: Boolean = false,
 ) {
-    val keepConnected: Boolean get() = visible || (pauseReason == null && (serviceActive || graceActive))
+    val keepConnected: Boolean get() = visible || (pauseReason == null && (serviceActive || graceActive || followingSpeech))
 }
 
 /** UI visibility changes must not replace a live socket when retention is still allowed. */
@@ -52,6 +53,11 @@ class BackgroundConnectionPolicy(
 
     fun serviceStarted() = synchronized(lock) {
         mutableState.value = mutableState.value.copy(serviceActive = true)
+    }
+
+    /** Only while a media foreground service is waiting for additional text in the current reply. */
+    fun followSpeech(active: Boolean) = synchronized(lock) {
+        mutableState.value = mutableState.value.copy(followingSpeech = active)
     }
 
     fun serviceStopped() = synchronized(lock) {

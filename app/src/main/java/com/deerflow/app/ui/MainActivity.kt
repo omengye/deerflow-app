@@ -56,7 +56,9 @@ import com.deerflow.app.ui.schedule.ScheduleViewModel
 import com.deerflow.app.ui.settings.OssSettingsScreen
 import com.deerflow.app.ui.settings.SettingsScreen
 import com.deerflow.app.ui.settings.TtsSettingsScreen
+import com.deerflow.app.ui.settings.AsrSettingsScreen
 import com.deerflow.app.ui.theme.DeerflowTheme
+import com.deerflow.app.data.tts.TtsMediaSession
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
@@ -68,9 +70,12 @@ class MainActivity : ComponentActivity() {
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
     private val scheduleClicks = Channel<ScheduleAlert>(Channel.CONFLATED)
     private val clickFlow = scheduleClicks.receiveAsFlow()
+    private val playerClicks = Channel<Unit>(Channel.CONFLATED)
+    private val playerFlow = playerClicks.receiveAsFlow()
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.action == TtsMediaSession.SHOW_PLAYER) playerClicks.trySend(Unit)
         TaskNotifications.scheduleAlert(intent)?.let { scheduleClicks.trySend(it) }
     }
 
@@ -78,10 +83,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (savedInstanceState == null) TaskNotifications.scheduleAlert(intent)?.let { scheduleClicks.trySend(it) }
+        if (savedInstanceState == null && intent.action == TtsMediaSession.SHOW_PLAYER) playerClicks.trySend(Unit)
 
         setContent {
             DeerflowTheme {
-                Box { AppRoot(clickFlow) }
+                Box { AppRoot(clickFlow, playerFlow) }
             }
         }
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -120,8 +126,11 @@ private object OssSettingsRoute
 @Serializable
 private object TtsSettingsRoute
 
+@Serializable
+private object AsrSettingsRoute
+
 @Composable
-private fun AppRoot(scheduleClicks: Flow<ScheduleAlert>) {
+private fun AppRoot(scheduleClicks: Flow<ScheduleAlert>, playerClicks: Flow<Unit>) {
     val navController = rememberNavController()
     val chatVm: ChatViewModel = viewModel()
     val proposalVm: ProposalViewModel = viewModel()
@@ -140,6 +149,13 @@ private fun AppRoot(scheduleClicks: Flow<ScheduleAlert>) {
         onPauseOrDispose { chatVm.setScheduleView(ScheduleView.OTHER) }
     }
     val alerts = remember { SnackbarHostState() }
+    LaunchedEffect(playerClicks, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            playerClicks.collectLatest {
+                if (chatVm.ttsPlayback.value.isActive) navController.popBackStack<ChatRoute>(inclusive = false)
+            }
+        }
+    }
     suspend fun openAlert(alert: ScheduleAlert) {
         if (chatVm.profileKey.first { it.isNotBlank() } != alert.profileKey) {
             alerts.showSnackbar("连接已切换，请先返回收到通知时的服务器。")
@@ -239,6 +255,10 @@ private fun AppRoot(scheduleClicks: Flow<ScheduleAlert>) {
                 onOpenSchedules = { navController.navigate(ScheduleRoute) },
                 onOpenMemory = { navController.navigate(MemoryRoute) },
                 onOpenSettings = { navController.navigate(SettingsRoute) },
+                onOpenAsr = {
+                    chatVm.stopTts()
+                    navController.navigate(AsrSettingsRoute)
+                },
             )
         }
         composable<ArtifactsRoute> {
@@ -289,6 +309,10 @@ private fun AppRoot(scheduleClicks: Flow<ScheduleAlert>) {
                     chatVm.stopTts()
                     navController.navigate(TtsSettingsRoute)
                 },
+                onOpenAsr = {
+                    chatVm.stopTts()
+                    navController.navigate(AsrSettingsRoute)
+                },
             )
         }
         composable<OssSettingsRoute> {
@@ -296,7 +320,18 @@ private fun AppRoot(scheduleClicks: Flow<ScheduleAlert>) {
                 onBack = { navController.popBackStack() },
             )
         }
+        composable<AsrSettingsRoute> {
+            DisposableEffect(chatVm) {
+                chatVm.setSpeechSettingsVisible(true)
+                onDispose { chatVm.setSpeechSettingsVisible(false) }
+            }
+            AsrSettingsScreen(onBack = { navController.popBackStack() })
+        }
         composable<TtsSettingsRoute> {
+            DisposableEffect(chatVm) {
+                chatVm.setSpeechSettingsVisible(true)
+                onDispose { chatVm.setSpeechSettingsVisible(false) }
+            }
             TtsSettingsScreen(
                 onBack = { navController.popBackStack() },
             )

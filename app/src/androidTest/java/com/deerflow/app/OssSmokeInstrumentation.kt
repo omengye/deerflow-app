@@ -29,6 +29,17 @@ class OssSmokeInstrumentation : Instrumentation() {
     override fun onStart() {
         val result = Bundle()
         try {
+            if (arguments?.getString("tts_playback") == "true") {
+                runTtsPlaybackSmoke(this) { result.putString("tts_stage", it) }
+                finish(Activity.RESULT_OK, result)
+                return
+            }
+            if (arguments?.getString("voice_input") == "true") {
+                runVoiceInputSmoke(this)
+                result.putString("voice_input", "cursor_selection_restore_conflict_cancel_passed")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
             if (arguments?.getString("credential_forms") == "true") {
                 runCredentialFormsSmoke(this)
                 result.putString("credential_forms", "key_only_and_username_key_passed")
@@ -97,6 +108,12 @@ class OssSmokeInstrumentation : Instrumentation() {
         } catch (error: Exception) {
             // Never return a raw HTTP exception, credentials or signed URL to test logs.
             result.putString("failure_type", error.javaClass.simpleName)
+            error.stackTrace.firstOrNull { it.fileName == "TtsPlaybackSmoke.kt" }?.let {
+                result.putInt("tts_test_line", it.lineNumber)
+            }
+            error.stackTrace.firstOrNull { it.fileName == "VoiceInputSmoke.kt" }?.let {
+                result.putInt("voice_test_line", it.lineNumber)
+            }
             result.putString("failure_code", if (error.message?.contains("OSS") == true) error.message else "device validation failed")
             finish(Activity.RESULT_CANCELED, result)
         }

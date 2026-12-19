@@ -52,6 +52,8 @@ class ConversationRepository(
     private val isConfigured = MutableStateFlow(false)
     private val taskNotifications by lazy { TaskNotifications(appContext) }
     val backgroundConnection = retention.state
+    internal val networkStatus = network.state
+    internal fun followSpeech(active: Boolean) = retention.followSpeech(active)
     val keepBackgroundConnection: StateFlow<Boolean> = settings.backgroundKeepAliveFlow
         .stateIn(scope, SharingStarted.Eagerly, false)
     val backgroundKeepAlive: StateFlow<Boolean> = combine(keepBackgroundConnection, isConfigured) { keep, configured ->

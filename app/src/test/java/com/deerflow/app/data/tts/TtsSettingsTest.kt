@@ -11,6 +11,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TtsSettingsTest {
+    @Test fun backgroundPlaybackDefaultsOnAndSurvivesProviderSwitchAndStorage() {
+        val old = Json.decodeFromString(TtsSettings.serializer(), """{"enabled":false}""")
+        assertTrue(old.backgroundPlayback)
+        assertFalse(old.enabled)
+        val disabled = old.copy(backgroundPlayback = false)
+        assertTrue(disabled.hasSavedConfiguration)
+        val encoded = Json.encodeToString(TtsSettings.serializer(), disabled.withProvider(TtsProvider.MINIMAX))
+        assertFalse(Json.decodeFromString(TtsSettings.serializer(), encoded).backgroundPlayback)
+    }
+
     @Test
     fun `disabled settings allow blank api key unless endpoint is invalid`() {
         val disabled = TtsSettings(enabled = false, apiKey = "")
